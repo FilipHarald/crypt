@@ -1,0 +1,983 @@
+//! Plan virtual segments from the core's first-match queries, date headings and the full scope counts.
+//! A row segment fetches just its intersection with the requested page.
+use crate::api::*;
+use inbox_core::{
+    list::{PREVIEW, date_heading},
+    model as m,
+    time::DAY_MS,
+    views::{GroupBy, Presentation, SectionKind, SectionSpec},
+};
+use inbox_store::{
+    Store,
+    projection::{self as p, Facet},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+pub(crate) fn scope(q: &ViewQuery) -> &str {
+    match &q.route.scope {
+        MailScope::Inboxes => p::INBOXES,
+        MailScope::Starred => p::STARRED,
+        MailScope::Mailbox(id) => id.as_str(),
+    }
+}
+fn category(c: &str) -> m::Category {
+    use m::Category::*;
+    match c {
+        "Receipts" => Receipts,
+        "Deliveries" => Deliveries,
+        "Newsletters" => Newsletters,
+        "Notifications" => Notifications,
+        "Promotions" => Promotions,
+        "Social" => Social,
+        _ => People,
+    }
+}
+fn add(a: &mut Count, b: &Count) {
+    a.total += b.total;
+    a.unread += b.unread;
+}
+struct Group {
+    spec: &'static SectionSpec,
+    count: Count,
+    facets: BTreeSet<Facet>,
+    days: BTreeMap<i64, Count>,
+}
+struct Groups {
+    groups: Vec<Group>,
+    all: BTreeSet<Facet>,
+    days: BTreeMap<i64, Count>,
+    total: Count,
+}
+fn groups(st: &Store, q: &ViewQuery) -> Result<Groups, Fault> {
+    if !q.preset.is_layout() {
+        return Err(Fault::Invalid);
+    }
+    let sc = scope(q);
+    let mut out = Groups {
+        groups: q
+            .preset
+            .spec()
+            .sections
+            .iter()
+            .map(|spec| Group {
+                spec,
+                count: Count::default(),
+                facets: BTreeSet::new(),
+                days: BTreeMap::new(),
+            })
+            .collect(),
+        all: BTreeSet::new(),
+        days: BTreeMap::new(),
+        total: Count::default(),
+    };
+    // Evaluate the actual ViewSpec predicate once per aggregate cell, not once per message.
+    let mut t = m::Thread {
+        id: m::ThreadId::new(""),
+        account: m::AccountId::new(""),
+        subject: String::new(),
+        messages: Arc::from([]),
+        mailboxes: vec![],
+        category: m::Category::People,
+        team: false,
+        unread: false,
+        starred: false,
+        last_ms: 0,
+        has_attachments: false,
+        has_invite: false,
+        rev: 0,
+    };
+    for bin in st.bins(sc)? {
+        let f = bin.facet;
+        t.category = category(&f.kind);
+        t.team = f.team;
+        t.has_invite = f.invite;
+        out.all.insert(f.clone());
+        add(&mut out.total, &bin.count);
+        add(out.days.entry(bin.day).or_default(), &bin.count);
+        if let Some(g) = out
+            .groups
+            .iter_mut()
+            .find(|g| g.spec.query.matches_fresh(&t, f.fresh))
+        {
+            g.facets.insert(f);
+            add(&mut g.count, &bin.count);
+            add(g.days.entry(bin.day).or_default(), &bin.count);
+        }
+    }
+    Ok(out)
+}
+fn filter(group: &BTreeSet<Facet>, all: &BTreeSet<Facet>) -> Option<Vec<Facet>> {
+    (group != all).then(|| group.iter().cloned().collect())
+}
+/// Each account's own addresses: its address and every send-as alias, lowercased.
+pub(crate) type Owners = BTreeMap<String, BTreeSet<String>>;
+pub(crate) fn owners(st: &Store, accounts: &[p::AccountInfo]) -> Result<Owners, Fault> {
+    let mut out = Owners::new();
+    for a in accounts {
+        let set = out.entry(a.id.clone()).or_default();
+        if let Some(v) = &a.address {
+            set.insert(v.trim().to_lowercase());
+        }
+        for i in st.identities(&a.id)? {
+            set.insert(i.address.trim().to_lowercase());
+        }
+    }
+    Ok(out)
+}
+fn first_name(name: &str) -> &str {
+    // An address-shaped or one-word name stays whole.
+    if name.contains('@') {
+        return name;
+    }
+    name.split_whitespace().next().unwrap_or(name)
+}
+fn summary(c: Card, fresh: bool, a: p::Addresses, owners: &Owners) -> Summary {
+    summary_in(c, fresh, a, owners, false)
+}
+/// A row. In Sent and Drafts (`sent`) it names who the mail went to and never reads as unread.
+fn summary_in(mut c: Card, fresh: bool, a: p::Addresses, owners: &Owners, sent: bool) -> Summary {
+    use inbox_store::text;
+    let own = owners.get(&c.account);
+    let mine = |p: &p::Person| {
+        !text::relayed(&p.name)
+            && p.address
+                .as_deref()
+                .is_some_and(|x| own.is_some_and(|o| o.contains(&x.trim().to_lowercase())))
+    };
+    let person = |p: &p::Person, sender: bool| Participant {
+        name: text::best_name(&p.name, p.address.as_deref()),
+        address: p.address.clone(),
+        me: mine(p),
+        sender,
+    };
+    let all_mine = !a.from.is_empty() && a.from.iter().all(mine);
+    let sent_to: Vec<Participant> = a.sent_to.iter().map(|p| person(p, false)).filter(|p| !p.me).collect();
+    if sent {
+        c.unread = false;
+        c.unread_count = 0;
+    }
+    // Filed in Sent but addressed only to the person (a note to self, a group's copy).
+    let to_self = sent && sent_to.is_empty() && !a.sent_to.is_empty();
+    let mut people: Vec<Participant> = if to_self {
+        a.sent_to.iter().take(1).map(|p| person(p, false)).collect()
+    } else if sent && !sent_to.is_empty() {
+        let mut v: Vec<Participant> = vec![];
+        for p in sent_to {
+            if !v.iter().any(|x| x.address.is_some() && x.address == p.address) {
+                v.push(p);
+            }
+        }
+        v
+    } else if all_mine {
+        let mut v: Vec<Participant> = vec![];
+        for p in a.to.iter().map(|p| person(p, false)).filter(|p| !p.me) {
+            if !v.iter().any(|x| x.address.is_some() && x.address == p.address) {
+                v.push(p);
+            }
+        }
+        if v.is_empty() {
+            // A note to self, or recipients not known: the person.
+            v = a.from.iter().take(1).map(|p| person(p, true)).collect();
+        }
+        v
+    } else {
+        a.from.iter().map(|p| person(p, true)).collect()
+    };
+    people.truncate(8);
+    let lead = people
+        .iter()
+        .find(|p| !p.me)
+        .map(|p| p.name.clone())
+        .or_else(|| a.first_to.as_ref().map(|p| text::best_name(&p.name, p.address.as_deref())))
+        .unwrap_or_default();
+    let several = people.len() > 1;
+    let participants = people
+        .iter()
+        .map(|p| {
+            if p.me {
+                "me"
+            } else if several {
+                first_name(&p.name)
+            } else {
+                p.name.as_str()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    c.sender = text::best_name(&c.sender, c.sender_address.as_deref());
+    c.preview = text::preview(&c.preview, 300);
+    Summary {
+        key: Key::new(&c.account, &c.id),
+        facts: c,
+        fresh,
+        lead,
+        participants,
+        people,
+        mailboxes: a.boxes,
+    }
+}
+#[allow(clippy::large_enum_variant, reason = "short-lived values of a list page, built and consumed once")]
+enum Segment {
+    One(Row),
+    Many {
+        preview: Option<Vec<(Card, bool)>>,
+        filter: Option<Vec<Facet>>,
+        span: Option<(i64, i64)>,
+        n: usize,
+        member: Option<&'static str>,
+    },
+}
+impl Segment {
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many { n, .. } => *n,
+        }
+    }
+}
+fn many(
+    f: Option<Vec<Facet>>,
+    span: Option<(i64, i64)>,
+    n: usize,
+    member: Option<&'static str>,
+) -> Segment {
+    Segment::Many {
+        preview: None,
+        filter: f,
+        span,
+        n,
+        member,
+    }
+}
+fn heading(label: &str, count: usize) -> Segment {
+    Segment::One(Row::Heading {
+        key: format!("h:{label}"),
+        label: label.into(),
+        count,
+    })
+}
+/// A day bucket's heading, keyed by the bucket's newest day rather than its words, so the
+/// same row carries on when midnight renames it ("Today" becomes "Yesterday") and the list
+/// keeps its place.
+fn day_heading(b: &Bucket, count: usize) -> Segment {
+    Segment::One(Row::Heading {
+        key: format!("h:{}", b.to),
+        label: b.label.clone(),
+        count,
+    })
+}
+struct Bucket {
+    label: String,
+    from: i64,
+    to: i64,
+    n: usize,
+}
+/// The day headings over the tally's days, exact on every day. The tally counts by days that
+/// start at midnight by one offset (the zone's when the engine started, or last re-tallied);
+/// on the other side of a daylight-saving change a true local midnight is an hour from that.
+/// So each tally day is split at the true midnights it holds, and where the sliver beyond one
+/// falls under another heading, its conversations are counted (a window of at most an hour,
+/// and only at a heading's edge) and moved there; heading ranges are true midnights, so the
+/// rows each heading fetches are the ones it counts.
+fn buckets(
+    st: &Store,
+    sc: &str,
+    f: Option<&[Facet]>,
+    clock: &LocalClock,
+    days: &BTreeMap<i64, Count>,
+) -> Result<Vec<Bucket>, Fault> {
+    let truth = |fixed: i64| clock.start_of_day(fixed + DAY_MS / 2);
+    let count = |lo: i64, hi: i64| -> Result<usize, Fault> {
+        Ok(if lo < hi { st.segment(sc, f, Some((lo, hi)), 0, usize::MAX >> 1)?.len() } else { 0 })
+    };
+    // Pieces newest first: (label, from, to, n).
+    let mut pieces: Vec<(String, i64, i64, usize)> = vec![];
+    for (&d, c) in days.iter().rev() {
+        let (lo, hi) = (truth(d), truth(d + DAY_MS));
+        let label = date_heading(clock, d + DAY_MS / 2);
+        let mut n = c.total;
+        let mut top = None;
+        let mut bottom = None;
+        // The end of this tally day lies on the next date.
+        if hi < d + DAY_MS && n > 0 {
+            let next = date_heading(clock, hi);
+            if next != label {
+                let k = count(hi, d + DAY_MS)?.min(n);
+                n -= k;
+                top = Some((next, hi, d + DAY_MS, k));
+            }
+        }
+        // Its start lies on the date before.
+        if lo > d && n > 0 {
+            let before = date_heading(clock, lo - 1);
+            if before != label {
+                let k = count(d, lo)?.min(n);
+                n -= k;
+                bottom = Some((before, d, lo, k));
+            }
+        }
+        let main_hi = if top.is_some() { hi } else { hi.max(d + DAY_MS) };
+        let main_lo = if bottom.is_some() { lo } else { lo.min(d) };
+        pieces.extend(top.filter(|p| p.3 > 0));
+        // A day whose conversations all belong to its neighbours has no heading of its own;
+        // a day with none (a stack's, in the Shelf list) keeps its range.
+        if n > 0 || c.total == 0 {
+            pieces.push((label, main_lo, main_hi, n));
+        }
+        pieces.extend(bottom.filter(|p| p.3 > 0));
+    }
+    let mut out: Vec<Bucket> = vec![];
+    for (label, from, to, n) in pieces {
+        if let Some(b) = out.last_mut()
+            && b.label == label
+        {
+            b.from = b.from.min(from);
+            b.to = b.to.max(to);
+            b.n += n;
+        } else {
+            out.push(Bucket { label, from, to, n });
+        }
+    }
+    Ok(out)
+}
+/// The tally's day that `t` falls in, by the offset the tally's day keys were made with.
+fn tally_day(days: &BTreeMap<i64, Count>, clock: &LocalClock, t: i64) -> i64 {
+    let offset = days.keys().next().map_or(i64::from(clock.offset_s) * 1000, |k| (-k).rem_euclid(DAY_MS));
+    t - (t + offset).rem_euclid(DAY_MS)
+}
+fn stack(st: &Store, sc: &str, g: &Group, demo: bool) -> Result<Stack, Fault> {
+    let kind = &g.facets.first().ok_or(Fault::Invalid)?.kind;
+    let top = st.top_cards(sc, kind, 6)?;
+    let newest = top.first().ok_or(Fault::Stale)?.date;
+    let mut senders = vec![];
+    for c in &top {
+        let name = inbox_store::text::best_name(&c.sender, c.sender_address.as_deref());
+        if !senders.contains(&name) {
+            senders.push(name);
+        }
+    }
+    if senders.len() < 6 && top.len() < g.count.total {
+        senders = st.stack_senders(sc, kind)?.iter().map(|n| inbox_store::text::best_name(n, None)).collect();
+        senders.dedup();
+    }
+    Ok(Stack {
+        id: g.spec.id,
+        name: g.spec.name,
+        count: g.count.clone(),
+        senders,
+        newest,
+        archivable: demo,
+    })
+}
+pub(crate) fn view(
+    st: &Store,
+    q: &ViewQuery,
+    clock: LocalClock,
+    revision: u64,
+) -> Result<ListPage, Fault> {
+    if q.at_revision.is_some_and(|v| v != revision) {
+        return Err(Fault::Stale);
+    }
+    // "date:<ms>": land on the first conversation older than the end of that local day.
+    let by_date = q.after.as_deref().and_then(|k| k.strip_prefix("date:")).map(|v| v.parse::<i64>().map_err(|_| Fault::Invalid)).transpose()?;
+    let mut start = if by_date.is_some() {
+        0
+    } else if let Some(k) = &q.after {
+        let mut it = k.split(':');
+        if it.next() != Some("page")
+            || it.next().and_then(|v| v.parse::<u64>().ok()) != Some(revision)
+            || it.next().and_then(|v| v.parse::<u64>().ok()) != Some(q.epoch)
+        {
+            return Err(Fault::Stale);
+        }
+        it.next()
+            .ok_or(Fault::Invalid)?
+            .parse::<usize>()
+            .map_err(|_| Fault::Invalid)?
+    } else {
+        0
+    };
+    let sc = scope(q);
+    let g = groups(st, q)?;
+    let cat = st.catalog()?;
+    let demo = cat.accounts.iter().all(|a| a.kind == "synthetic");
+    let owners = owners(st, &cat.accounts)?;
+    let mailbox = cat.boxes.iter().find(|b| b.id == sc);
+    let sent_scope = matches!(sc, "@sent" | "@drafts") || mailbox.is_some_and(|b| matches!(b.role.as_str(), "sent" | "drafts"));
+    let unified = cat.unified.iter().find(|b| b.id == sc);
+    let scope_title = match &q.route.scope {
+        MailScope::Inboxes => "All inboxes".into(),
+        MailScope::Starred => "Starred".into(),
+        MailScope::Mailbox(_) if unified.is_some() => unified.map(|b| b.name.clone()).unwrap_or_default(),
+        MailScope::Mailbox(_) => {
+            let b = mailbox.ok_or(Fault::Invalid)?;
+            if b.role == "inbox" {
+                format!(
+                    "{} inbox",
+                    cat.accounts
+                        .iter()
+                        .find(|a| a.id == b.account)
+                        .ok_or(Fault::Invalid)?
+                        .name
+                )
+            } else {
+                b.name.clone()
+            }
+        }
+    };
+    let sections = g
+        .groups
+        .iter()
+        .map(|x| Section {
+            id: x.spec.id,
+            name: x.spec.name,
+            count: x.count.clone(),
+        })
+        .collect();
+    let mut tabs = vec![];
+    let mut active_tab = None;
+    let mut title = scope_title.clone();
+    let mut count = g.total.clone();
+    let mut seg = vec![];
+    // Sections, splits and bundles sort an inbox. Every other mailbox, and an inbox whose
+    // bundles are switched off (`route.all`), is one plain list, newest first, by day.
+    let inbox = sc == p::INBOXES || mailbox.is_some_and(|b| b.role == "inbox");
+    let plain = !inbox || q.route.all;
+    let by_day = q.preset.spec().group_by == GroupBy::Date;
+    let dated = |seg: &mut Vec<Segment>| {
+        for b in buckets(st, sc, None, &clock, &g.days)? {
+            seg.push(day_heading(&b, b.n));
+            seg.push(many(None, Some((b.from, b.to)), b.n, None));
+        }
+        Ok::<(), Fault>(())
+    };
+    match q.preset.spec().presentation {
+        Presentation::Tabs => {
+            if inbox && !q.route.all {
+                for x in &g.groups {
+                    tabs.push(Tab {
+                        id: x.spec.id,
+                        name: x.spec.name,
+                        unread: x.count.unread,
+                    });
+                }
+                // The tab asked for; where none was and the tabs are by day (the inbox's
+                // splits), the first that holds anything.
+                let x = g
+                    .groups
+                    .iter()
+                    .find(|x| Some(x.spec.id) == q.route.tab)
+                    .or_else(|| g.groups.iter().find(|x| by_day && x.count.total > 0))
+                    .unwrap_or(&g.groups[0]);
+                active_tab = Some(x.spec.id);
+                count = x.count.clone();
+                let f = filter(&x.facets, &g.all);
+                if by_day {
+                    for b in buckets(st, sc, f.as_deref(), &clock, &x.days)? {
+                        seg.push(day_heading(&b, b.n));
+                        seg.push(many(f.clone(), Some((b.from, b.to)), b.n, None));
+                    }
+                } else {
+                    seg.push(many(f, None, x.count.total, None));
+                }
+            } else if by_day {
+                dated(&mut seg)?;
+            } else {
+                seg.push(many(None, None, g.total.total, None));
+            }
+        }
+        Presentation::Stacked => {
+            let chosen = q
+                .route
+                .stack
+                .and_then(|id| g.groups.iter().find(|x| x.spec.id == id));
+            if chosen.is_some() || plain {
+                let (days, f) = if let Some(x) = chosen {
+                    count = x.count.clone();
+                    title = x.spec.name.into();
+                    (&x.days, filter(&x.facets, &g.all))
+                } else {
+                    if q.route.all && inbox {
+                        title = "All".into();
+                    }
+                    (&g.days, None)
+                };
+                for b in buckets(st, sc, f.as_deref(), &clock, days)? {
+                    seg.push(day_heading(&b, b.n));
+                    seg.push(many(f.clone(), Some((b.from, b.to)), b.n, None));
+                }
+            } else {
+                if sc == p::INBOXES {
+                    title = "Inbox".into();
+                }
+                let mut last = None;
+                for x in &g.groups {
+                    if x.count.total == 0 {
+                        continue;
+                    }
+                    let label = x.spec.heading.unwrap_or(x.spec.name);
+                    if last.is_none_or(|(_, l)| l != label) {
+                        last = Some((seg.len(), label));
+                        seg.push(heading(label, 0));
+                    }
+                    if let Some((i, _)) = last
+                        && let Segment::One(Row::Heading { count, .. }) = &mut seg[i]
+                    {
+                        *count += if x.spec.kind == SectionKind::Stack {
+                            1
+                        } else {
+                            x.count.total
+                        };
+                    }
+                    if x.spec.kind == SectionKind::Stack {
+                        seg.push(Segment::One(Row::Stack(stack(st, sc, x, demo)?)));
+                    } else {
+                        let f = filter(&x.facets, &g.all);
+                        if q.preset == PresetId::Column
+                            && !q.route.more
+                            && x.count.total > PREVIEW + 1
+                        {
+                            let preview = st.segment(sc, f.as_deref(), None, 0, PREVIEW)?;
+                            let visible = preview.iter().filter(|(c, _)| c.unread).count();
+                            seg.push(Segment::Many {
+                                filter: f,
+                                span: None,
+                                n: PREVIEW,
+                                member: None,
+                                preview: Some(preview),
+                            });
+                            seg.push(Segment::One(Row::More {
+                                section: x.spec.id,
+                                hidden: Count {
+                                    total: x.count.total - PREVIEW,
+                                    unread: x.count.unread - visible,
+                                },
+                            }));
+                        } else {
+                            seg.push(many(f, None, x.count.total, None));
+                        }
+                    }
+                }
+            }
+        }
+        Presentation::Shelf if plain => dated(&mut seg)?,
+        Presentation::Shelf => {
+            let mut days = BTreeMap::new();
+            let mut people = BTreeSet::new();
+            let mut stacks = vec![];
+            for x in &g.groups {
+                if x.spec.kind == SectionKind::Rows {
+                    people.extend(x.facets.iter().cloned());
+                    for (&d, c) in &x.days {
+                        add(days.entry(d).or_default(), c);
+                    }
+                } else if x.count.total > 0 {
+                    let b = stack(st, sc, x, demo)?;
+                    days.entry(tally_day(&g.days, &clock, b.newest)).or_default();
+                    stacks.push((b, filter(&x.facets, &g.all)));
+                }
+            }
+            stacks.sort_by_key(|(s, _)| std::cmp::Reverse(s.newest));
+            let people_f = filter(&people, &g.all);
+            for d in buckets(st, sc, people_f.as_deref(), &clock, &days)? {
+                let these = stacks
+                    .iter()
+                    .filter(|(s, _)| s.newest >= d.from && s.newest < d.to);
+                seg.push(day_heading(&d, d.n + these.clone().count()));
+                seg.push(many(
+                    filter(&people, &g.all),
+                    Some((d.from, d.to)),
+                    d.n,
+                    None,
+                ));
+                for (s, f) in these {
+                    seg.push(Segment::One(Row::Stack(s.clone())));
+                    if q.route.open.contains(&s.id) {
+                        seg.push(many(f.clone(), None, s.count.total, Some(s.id)));
+                    }
+                }
+            }
+        }
+        Presentation::Single => return Err(Fault::Invalid),
+    }
+    let rows_total: usize = seg.iter().map(Segment::len).sum();
+    if let Some(day) = by_date {
+        let cutoff = day + 86_400_000;
+        let (mut at, mut found) = (0usize, None);
+        // The first row, in the page's own order, dated at or before the end of that day: a run
+        // of conversations by its count, a single row (a bundle, by its newest mail; a
+        // conversation; a member) by its date. Sectioned layouts land in the first section
+        // that reaches back to the day.
+        for (i, s) in seg.iter().enumerate() {
+            let hit = match s {
+                Segment::Many { filter, span, n, .. } => {
+                    let k = st.segment_newer(sc, filter.as_deref(), *span, cutoff)?.min(*n);
+                    (k < *n).then_some(k)
+                }
+                // A bundle or a section's More row holds the day when any of its conversations is
+                // dated at or before it: land on that row (the person opens it there).
+                Segment::One(Row::Stack(b)) => {
+                    // Date-ordered layouts place a bundle under the day of its newest mail: that
+                    // alone places it. A sectioned one (Column) gathers older mail in it.
+                    let reaches = b.newest < cutoff
+                        || q.preset == PresetId::Column && g.groups.iter().find(|x| x.spec.id == b.id).is_some_and(|x| {
+                            let f = filter(&x.facets, &g.all);
+                            st.segment_newer(sc, f.as_deref(), None, cutoff).is_ok_and(|k| k < b.count.total)
+                        });
+                    reaches.then_some(0)
+                }
+                Segment::One(Row::More { .. }) => match i.checked_sub(1).map(|p| &seg[p]) {
+                    Some(Segment::Many { filter: f, .. }) => {
+                        let total = st.segment(sc, f.as_deref(), None, 0, usize::MAX >> 1).map(|v| v.len()).unwrap_or(0);
+                        let newer = st.segment_newer(sc, f.as_deref(), None, cutoff)?;
+                        (newer < total).then_some(0)
+                    }
+                    _ => None,
+                },
+                Segment::One(Row::Thread(r) | Row::Member { row: r, .. }) => (r.facts.date < cutoff).then_some(0),
+                Segment::One(_) => None,
+            };
+            if let Some(k) = hit {
+                // The day's heading, when this is the first row under it.
+                found = Some(if k == 0 && i > 0 && matches!(seg[i - 1], Segment::One(Row::Heading { .. })) { at - 1 } else { at + k });
+                break;
+            }
+            at += s.len();
+        }
+        start = found.unwrap_or(rows_total.saturating_sub(1));
+    }
+    if start > rows_total {
+        return Err(Fault::Stale);
+    }
+    let end = start.saturating_add(q.limit.clamp(1, 100)).min(rows_total);
+    // Conversations above rows[0] (runs, single conversations and bundle members; not
+    // headings, bundles or More rows): "3 of 401" survives a reload further down.
+    let mut first_conversation = 0;
+    {
+        let mut at = 0;
+        for s in &seg {
+            if at >= start {
+                break;
+            }
+            let above = (start - at).min(s.len());
+            if matches!(s, Segment::Many { .. } | Segment::One(Row::Thread(_) | Row::Member { .. })) {
+                first_conversation += above;
+            }
+            at += s.len();
+        }
+    }
+    let mut at = 0;
+    let mut rows = vec![];
+    for segment in seg {
+        let n = segment.len();
+        if at < end && at + n > start {
+            match segment {
+                Segment::One(r) => rows.push(r),
+                Segment::Many {
+                    filter,
+                    span,
+                    member,
+                    preview,
+                    ..
+                } => {
+                    let skip = start.saturating_sub(at);
+                    let take = (end - at).min(n) - skip;
+                    let cards = match preview {
+                        Some(rows) => rows.into_iter().skip(skip).take(take).collect(),
+                        None => st.segment(sc, filter.as_deref(), span, skip, take)?,
+                    };
+                    if cards.len() != take {
+                        return Err(Fault::Stale);
+                    }
+                    let mut addresses = st.page_addresses(&cards)?;
+                    for (i, (c, fresh)) in cards.into_iter().enumerate() {
+                        let addr = addresses
+                            .remove(&(c.account.clone(), c.id.clone()))
+                            .ok_or(Fault::Invalid)?;
+                        let row = summary_in(c, fresh && !sent_scope, addr, &owners, sent_scope);
+                        rows.push(if let Some(id) = member {
+                            Row::Member {
+                                row,
+                                stack: id,
+                                last: skip + i + 1 == n,
+                            }
+                        } else {
+                            Row::Thread(row)
+                        });
+                    }
+                }
+            }
+        }
+        at += n;
+    }
+    if sent_scope {
+        count.unread = 0;
+    }
+    Ok(ListPage {
+        revision,
+        epoch: q.epoch,
+        clock,
+        title,
+        count,
+        rows_total,
+        rows,
+        next: (end < rows_total).then(|| format!("page:{revision}:{}:{end}", q.epoch)),
+        first_ordinal: start,
+        first_conversation,
+        sections,
+        tabs,
+        active_tab,
+    })
+}
+pub(crate) fn targets(
+    st: &Store,
+    t: &Target,
+    q: &ViewQuery,
+    _clock: LocalClock,
+) -> Result<Vec<Key>, Fault> {
+    match t {
+        Target::Thread(k) => Ok(vec![k.clone()]),
+        Target::Stack(id) => {
+            let g = groups(st, q)?;
+            let x = g
+                .groups
+                .iter()
+                .find(|x| x.spec.kind == SectionKind::Stack && x.spec.id == *id)
+                .ok_or(Fault::Invalid)?;
+            Ok(st
+                .group_keys(
+                    scope(q),
+                    &x.facets
+                        .iter()
+                        .map(|f| f.kind.clone())
+                        .collect::<BTreeSet<_>>(),
+                )?
+                .into_iter()
+                .map(|(a, id)| Key::new(a, id))
+                .collect())
+        }
+    }
+}
+/// Rows for conversation hits, in hit order, from whichever scope holds them (all mail, then
+/// spam, then trash).
+/// The rows for some conversations as one mailbox shows them (keys not in it are left out).
+pub(crate) fn summaries(st: &Store, scope: &str, keys: &[Key]) -> Result<Vec<Summary>, Fault> {
+    let owners = owners(st, &st.catalog()?.accounts)?;
+    let pairs: Vec<(String, String)> = keys.iter().take(500).map(|k| (k.account.clone(), k.id.clone())).collect();
+    let cards: Vec<_> = st.cards_for(scope, &pairs)?.into_iter().map(|c| { let u = c.unread; (c, u) }).collect();
+    let mut addr = st.page_addresses(&cards)?;
+    cards
+        .into_iter()
+        .map(|(c, u)| {
+            let a = addr.remove(&(c.account.clone(), c.id.clone())).ok_or(Fault::Invalid)?;
+            Ok(summary(c, u, a, &owners))
+        })
+        .collect()
+}
+fn hit_rows(st: &Store, hits: &[inbox_store::search::Hit]) -> Result<Vec<Summary>, Fault> {
+    let owners = owners(st, &st.catalog()?.accounts)?;
+    let mut cards = vec![];
+    for h in hits {
+        for scope in ["@live", "@junk", "@trash"] {
+            if let Some(c) = st.cards_for(scope, &[(h.account.clone(), h.conversation.clone())])?.into_iter().next() {
+                let u = c.unread;
+                cards.push((c, u));
+                break;
+            }
+        }
+    }
+    let mut addr = st.page_addresses(&cards)?;
+    cards
+        .into_iter()
+        .map(|(c, u)| {
+            let a = addr.remove(&(c.account.clone(), c.id.clone())).ok_or(Fault::Invalid)?;
+            Ok(summary(c, u, a, &owners))
+        })
+        .collect()
+}
+pub(crate) fn search(st: &Store, text: &str, clock: LocalClock) -> Result<Vec<Summary>, Fault> {
+    if text.trim().is_empty() || text.len() > 1024 {
+        return Err(Fault::Invalid);
+    }
+    let p = inbox_store::search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
+    let page = st.search_page(&p, "@live", 0, 6, clock.now_ms)?;
+    hit_rows(st, &page.hits)
+}
+/// A search's whole ordered result, taken at its first page, so later pages slice the same
+/// order (the ranking moves with the clock and with background indexing).
+pub(crate) struct Snapshot {
+    id: u64,
+    text: String,
+    scope: String,
+    revision: u64,
+    hits: Vec<inbox_store::search::Hit>,
+    capped: bool,
+    rejected: Vec<Rejected>,
+}
+#[derive(Default)]
+pub(crate) struct Snapshots {
+    next: u64,
+    kept: std::collections::VecDeque<Snapshot>,
+}
+#[allow(clippy::too_many_arguments, reason = "one call site, each argument a distinct part of the page")]
+pub(crate) fn search_page(
+    st: &Store,
+    snaps: &mut Snapshots,
+    text: &str,
+    scope: &str,
+    limit: usize,
+    after: Option<&str>,
+    clock: LocalClock,
+    revision: u64,
+) -> Result<SearchPage, Fault> {
+    if text.trim().is_empty() || text.len() > 1024 {
+        return Err(Fault::Invalid);
+    }
+    let limit = limit.clamp(1, 100);
+    let p = inbox_store::search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
+    let (n, offset) = match after {
+        None => {
+            let all = st.search_all(&p, scope, clock.now_ms)?;
+            snaps.next += 1;
+            let rejected = p.rejected.iter().chain(&all.rejected).map(|(t, r)| Rejected { token: t.clone(), reason: r }).collect();
+            snaps.kept.push_back(Snapshot { id: snaps.next, text: text.into(), scope: scope.into(), revision, hits: all.hits, capped: all.capped, rejected });
+            // A few searches stay pageable (the app's current one and a back step or two).
+            while snaps.kept.len() > 8 {
+                snaps.kept.pop_front();
+            }
+            (snaps.kept.len() - 1, 0)
+        }
+        Some(k) => {
+            let mut it = k.split(':');
+            let (Some("search"), Some(id), Some(at), None) = (it.next(), it.next().and_then(|v| v.parse::<u64>().ok()), it.next().and_then(|v| v.parse::<usize>().ok()), it.next()) else {
+                return Err(Fault::Invalid);
+            };
+            // An old cursor (from before snapshots, or a search long gone): search again.
+            let n = snaps.kept.iter().position(|s| s.id == id && s.text == text && s.scope == scope).ok_or(Fault::Stale)?;
+            (n, at)
+        }
+    };
+    let snap = &snaps.kept[n];
+    let slice = &snap.hits[offset.min(snap.hits.len())..(offset + limit).min(snap.hits.len())];
+    // Each field marks the words that searched it: plain words everywhere; from: only the
+    // sender (and addresses), to: only the people, subject: only the subject.
+    let plain: Vec<String> = p.terms.iter().map(|t| t.0.clone()).collect();
+    let with = |extra: &[&Vec<String>]| -> Vec<String> { let mut v = plain.clone(); for e in extra { v.extend(e.iter().cloned()); } v };
+    let subject_words = with(&[&p.filters.subject]);
+    let sender_words = with(&[&p.filters.from]);
+    let people_words = with(&[&p.filters.from, &p.filters.to]);
+    let mut rows = hit_rows(st, slice)?;
+    // Top results on the first page (at most 3, before the date-ordered ones, which still list
+    // them in their place): an exact subject, an exact sender, then mail from the people the
+    // person writes to most. Picked among the 100 newest matches.
+    let mut top = 0;
+    // The person's own name or address is on all their mail: newest first, nothing above it.
+    if offset == 0 && snap.hits.len() > 1 && !st.names_the_person(&p)? {
+        let words = text.trim().to_lowercase();
+        let plain_text = p.filters.from.is_empty() && p.filters.subject.is_empty() && p.filters.to.is_empty() && !words.contains(':');
+        let strip = |s: &str| {
+            let mut s = s.trim().to_lowercase();
+            while let Some(r) = ["re:", "fwd:", "fw:", "aw:", "sv:"].iter().find_map(|pre| s.strip_prefix(pre).map(|r| r.trim_start().to_owned())) {
+                s = r;
+            }
+            s
+        };
+        let mut favourites: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let candidates = hit_rows(st, &snap.hits[..snap.hits.len().min(100)])?;
+        let mut scored: Vec<(u8, i64, Summary)> = vec![];
+        for c in candidates {
+            let fav = favourites.entry(c.key.account.clone()).or_insert_with(|| st.most_written(&c.key.account, 3).unwrap_or_default());
+            let addr = c.facts.sender_address.clone().unwrap_or_default().to_lowercase();
+            let score = if plain_text && strip(&c.facts.subject) == words {
+                3
+            } else if plain_text && (c.facts.sender.to_lowercase() == words || addr == words) {
+                2
+            } else if !addr.is_empty() && fav.contains(&addr) {
+                1
+            } else {
+                0
+            };
+            if score > 0 {
+                scored.push((score, c.facts.date, c));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let picked: Vec<Summary> = scored.into_iter().take(3).map(|(_, _, c)| c).collect();
+        top = picked.len();
+        rows.splice(0..0, picked);
+    }
+    let own = st.every_own_address()?;
+    let hits = rows
+        .into_iter()
+        .map(|row| {
+            let r = |t: &str, w: &[String]| inbox_store::search::ranges(t, w);
+            let (people, excerpt) = st.match_context(&row.key.account, &row.key.id, &people_words, &plain, &own)?;
+            Ok(SearchHit {
+                server: false,
+                matches: Matches {
+                    subject: r(&row.facts.subject, &subject_words),
+                    sender: r(&row.facts.sender, &sender_words),
+                    participants: r(&row.participants, &people_words),
+                    preview: r(&row.facts.preview, &plain),
+                    addresses: people.into_iter().map(|(name, address, ranges, sender)| AddressMatch { name, address, ranges, sender }).collect(),
+                    body: excerpt.map(|(text, ranges)| Excerpt { text, ranges }),
+                },
+                row,
+            })
+        })
+        .collect::<Result<Vec<_>, Fault>>()?;
+    let end = offset + slice.len();
+    Ok(SearchPage {
+        revision,
+        hits,
+        total: snap.hits.len(),
+        more: snap.capped,
+        next: (end < snap.hits.len()).then(|| format!("search:{}:{end}", snap.id)),
+        indexing: st.search_backlog()?,
+        top,
+        changed: snap.revision != revision,
+        rejected: snap.rejected.clone(),
+    })
+}
+
+pub(crate) fn preview(
+    st: &Store,
+    q: &ViewQuery,
+    id: &str,
+    limit: usize,
+    revision: u64,
+) -> Result<Answer, Fault> {
+    if q.at_revision.is_some_and(|r| r != revision) {
+        return Err(Fault::Stale);
+    }
+    let g = groups(st, q)?;
+    let section = g
+        .groups
+        .iter()
+        .find(|s| s.spec.kind == SectionKind::Stack && s.spec.id == id)
+        .ok_or(Fault::Invalid)?;
+    let cards = st.segment(
+        scope(q),
+        filter(&section.facets, &g.all).as_deref(),
+        None,
+        0,
+        limit.min(12),
+    )?;
+    let owners = owners(st, &st.catalog()?.accounts)?;
+    let mut addr = st.page_addresses(&cards)?;
+    let members = cards
+        .into_iter()
+        .map(|(c, f)| {
+            let a = addr
+                .remove(&(c.account.clone(), c.id.clone()))
+                .ok_or(Fault::Invalid)?;
+            Ok(summary(c, f, a, &owners))
+        })
+        .collect::<Result<_, Fault>>()?;
+    Ok(Answer::StackMembers {
+        total: section.count.total,
+        members,
+    })
+}

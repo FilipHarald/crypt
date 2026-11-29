@@ -1,0 +1,83 @@
+//! What is new since an account was first caught up: messages that arrived while the app was
+//! watching, for notifications and an "n new" pill. Older mail filled in by backfill is never
+//! an arrival.
+use crate::{Result, Store};
+use rusqlite::{Transaction, params};
+
+/// Arrival rows kept per account (the oldest go first).
+const KEEP: i64 = 1000;
+/// Grace for a message whose arrival time is a little before the account was caught up.
+const GRACE_MS: i64 = 10 * 60 * 1000;
+pub struct ArrivalRow {
+    pub seq: i64,
+    pub account: String,
+    pub entry: String,
+    pub conversation: String,
+    pub at_ms: i64,
+    pub date_ms: i64,
+    pub author: String,
+    pub endpoint: Option<String>,
+    pub subject: String,
+    pub preview: String,
+}
+impl Store {
+    pub(crate) fn init_arrivals(&self) -> Result<()> {
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS arrival(seq INTEGER PRIMARY KEY AUTOINCREMENT,a TEXT NOT NULL,entry TEXT NOT NULL,conversation TEXT NOT NULL,at_ms INTEGER NOT NULL,FOREIGN KEY(a,entry) REFERENCES entries(a,id) ON DELETE CASCADE);
+             CREATE INDEX IF NOT EXISTS arrival_entry ON arrival(a,entry);
+             CREATE TABLE IF NOT EXISTS arrival_base(a TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,since_ms INTEGER NOT NULL);",
+        )?;
+        Ok(())
+    }
+    /// The account is caught up for the first time: from now on new messages are arrivals.
+    pub fn arrivals_from(&self, a: &str, now_ms: i64) -> Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO arrival_base VALUES(?1,?2)", params![a, now_ms])?;
+        Ok(())
+    }
+    /// Arrivals after `after` (a seq), oldest first, at most `limit`: in an inbox, unread,
+    /// still here. The caller drops the person's own messages.
+    pub fn arrivals(&self, after: i64, limit: usize) -> Result<(Vec<ArrivalRow>, i64)> {
+        let last: i64 = self.db.query_row("SELECT coalesce(max(seq),0) FROM arrival", [], |r| r.get(0))?;
+        let rows = self
+            .db
+            .prepare(
+                "SELECT v.seq,v.a,v.entry,v.conversation,v.at_ms,e.date_ms,e.author,e.endpoint,c.title,e.preview FROM arrival v
+                 JOIN entries e ON (e.a,e.id)=(v.a,v.entry) JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
+                 WHERE v.seq>?1 AND e.unread
+                   AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
+                 ORDER BY v.seq LIMIT ?2",
+            )?
+            .query_map(params![after, limit as i64], |r| {
+                Ok(ArrivalRow {
+                    seq: r.get(0)?,
+                    account: r.get(1)?,
+                    entry: r.get(2)?,
+                    conversation: r.get(3)?,
+                    at_ms: r.get(4)?,
+                    date_ms: r.get(5)?,
+                    author: r.get(6)?,
+                    endpoint: r.get(7)?,
+                    subject: r.get(8)?,
+                    preview: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((rows, last))
+    }
+}
+/// A message just stored for the first time: an arrival when its account is caught up and the
+/// message is recent (by its arrival time, not its Date header).
+pub(crate) fn note(tx: &Transaction<'_>, a: &str, entry: &str, conversation: &str, date_ms: i64) -> Result<()> {
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='arrival_base')", [], |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let now: i64 = tx.query_row("SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)", [], |r| r.get(0))?;
+    if tx.execute(
+        "INSERT INTO arrival(a,entry,conversation,at_ms) SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM arrival_base WHERE a=?1 AND ?5>=since_ms-?6)",
+        params![a, entry, conversation, now, date_ms, GRACE_MS],
+    )? == 1
+    {
+        tx.execute("DELETE FROM arrival WHERE a=?1 AND seq<=(SELECT seq FROM arrival WHERE a=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)", params![a, KEEP])?;
+    }
+    Ok(())
+}

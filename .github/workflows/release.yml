@@ -1,0 +1,336 @@
+name: Release
+on:
+  push:
+    branches: [dev, production]
+  workflow_dispatch:
+
+permissions: {contents: read}
+concurrency:
+  group: crypt-release-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run: {shell: bash}
+env:
+  CARGO_INCREMENTAL: "0"
+  CRYPT_TEAM_ID: 5NZ4Q7NXJ4
+  CRYPT_RELEASE_COMMIT: ${{ github.sha }}
+  CRYPT_BUILD_NUMBER: ${{ github.run_number }}
+  CRYPT_UPDATE_PUBLIC_KEY: ${{ vars.CRYPT_UPDATE_PUBLIC_KEY }}
+
+jobs:
+  plan:
+    if: github.repository == 'anomalyco/crypt' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/production')
+    runs-on: ubuntu-24.04
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: &checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: &source {ref: '${{ github.sha }}', persist-credentials: false}
+      - id: plan
+        run: |
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]] || { echo 'Dispatch a fresh release to obtain a new build number.' >&2; exit 1; }
+          [[ "$CRYPT_UPDATE_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]]
+          if [[ "$GITHUB_REF_NAME" == dev ]]; then
+            channel=dev
+            version="0.0.0-dev-$CRYPT_BUILD_NUMBER"
+          else
+            channel=stable
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("apps/desktop/Cargo.toml","rb"))["package"]["version"])')
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
+          printf 'channel=%s\nversion=%s\n' "$channel" "$version" >> "$GITHUB_OUTPUT"
+  checks:
+    uses: ./.github/workflows/ci.yml
+    with: {skip-cache: true}
+
+  build-mac:
+    needs: plan
+    strategy:
+      matrix: &macs
+        include:
+          - {os: macos-15, arch: arm64}
+          - {os: macos-15-intel, arch: x64}
+    runs-on: ${{ matrix.os }}
+    env: &stamp
+      CRYPT_RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
+      CRYPT_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    outputs: &matrix-ids
+      arm64: ${{ steps.record.outputs.arm64 }}
+      x64: ${{ steps.record.outputs.x64 }}
+    steps:
+      - uses: *checkout
+        with: *source
+      - uses: ./.github/actions/toolchain
+      - run: CARGO_BUILD_JOBS=$(sysctl -n hw.logicalcpu) scripts/bundle-mac.sh --unsigned
+      - id: upload
+        uses: &upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-mac-${{ matrix.arch }}
+          path: target/Inbox.app.tar
+          if-no-files-found: error
+      - &record-id
+        id: record
+        env: {ARCH: '${{ matrix.arch }}', ID: '${{ steps.upload.outputs.artifact-id }}'}
+        run: |
+          [[ "$ID" =~ ^[1-9][0-9]*$ ]]
+          echo "$ARCH=$ID" >> "$GITHUB_OUTPUT"
+
+  sign-mac:
+    needs: [plan, build-mac]
+    environment: release
+    permissions: &sign {contents: read, id-token: write}
+    strategy: {matrix: *macs}
+    runs-on: ${{ matrix.os }}
+    env: *stamp
+    outputs: *matrix-ids
+    steps:
+      - uses: *checkout
+        with: &boundary
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+      - uses: &download actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, digest mismatch fails
+        with:
+          artifact-ids: "${{ needs.build-mac.outputs[matrix.arch] || 'missing' }}"
+          path: ${{ runner.temp }}/in
+      - &aws
+        id: aws
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ vars.CRYPT_RELEASE_ROLE_ARN }}
+          output-env-credentials: false
+          output-credentials: true
+      - name: Import Apple credentials on the isolated runner
+        env: &aws-session
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/with-secrets.sh APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
+            APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
+      - name: Sign, notarize and staple Inbox.app and the DMG
+        env:
+          CRYPT_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          CRYPT_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+          ARCH: ${{ matrix.arch }}
+        run: bash .github/release/sign-macos.sh "$RUNNER_TEMP/in/Inbox.app.tar" "$RUNNER_TEMP/dist" "$ARCH"
+      - if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/credentials/signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db"; fi
+          rm -f "$RUNNER_TEMP/credentials/notary-key.p8" "$RUNNER_TEMP/credentials/certificate.p12"
+      - id: upload
+        uses: *upload
+        with:
+          name: mac-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+      - *record-id
+
+  verify-mac:
+    needs: sign-mac
+    strategy: {matrix: *macs}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: *checkout
+        with: *source
+      - uses: *download
+        with:
+          artifact-ids: "${{ needs.sign-mac.outputs[matrix.arch] || 'missing' }}"
+          path: ${{ runner.temp }}/dist
+      - env: {ARCH: '${{ matrix.arch }}'}
+        run: |
+          ditto -x -k "$RUNNER_TEMP/dist/Crypt-macos-$ARCH.zip" "$RUNNER_TEMP/unpacked"
+          scripts/release-check.sh "$RUNNER_TEMP/unpacked/Inbox.app" --distributed
+          xcrun stapler validate "$RUNNER_TEMP/dist/Crypt-macos-$ARCH.dmg"
+
+  linux:
+    needs: plan
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-24.04, arch: x64}
+          - {os: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.os }}
+    env: *stamp
+    outputs: *matrix-ids
+    steps:
+      - uses: *checkout
+        with: *source
+      - uses: ./.github/actions/toolchain
+      - env: {ARCH: '${{ matrix.arch }}'}
+        run: |
+          bash scripts/bundle-linux.sh
+          mkdir "$RUNNER_TEMP/dist"
+          cp target/dist/*.AppImage "$RUNNER_TEMP/dist/Crypt-linux-$ARCH.AppImage"
+          cp target/dist/*.deb "$RUNNER_TEMP/dist/Crypt-linux-$ARCH.deb"
+          dpkg-deb --extract "$RUNNER_TEMP/dist/Crypt-linux-$ARCH.deb" "$RUNNER_TEMP/deb"
+          for bin in inbox inboxctl; do cmp "target/release/$bin" "$RUNNER_TEMP/deb/usr/bin/$bin"; done
+      - id: upload
+        uses: *upload
+        with:
+          name: linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+      - *record-id
+
+  build-win:
+    needs: plan
+    runs-on: windows-2025
+    env: *stamp
+    outputs: {artifact: '${{ steps.upload.outputs.artifact-id }}'}
+    steps:
+      - uses: *checkout
+        with: *source
+      - uses: ./.github/actions/toolchain
+      - run: cargo build --locked --release --no-default-features -p inbox-desktop -p inboxctl
+      - id: upload
+        uses: *upload
+        with:
+          name: unsigned-win-bin
+          path: |
+            target/release/inbox.exe
+            target/release/inboxctl.exe
+          if-no-files-found: error
+
+  sign-win-bin:
+    needs: build-win
+    runs-on: windows-2025
+    environment: release
+    permissions: *sign
+    outputs: {artifact: '${{ steps.upload.outputs.artifact-id }}'}
+    steps:
+      - uses: *checkout
+        with: *boundary
+      - uses: *download
+        with: {artifact-ids: "${{ needs.build-win.outputs.artifact || 'missing' }}", path: '${{ runner.temp }}/sign'}
+      - name: Require exactly the expected unsigned binaries
+        shell: pwsh
+        run: |
+          $names = (Get-ChildItem -Force "$env:RUNNER_TEMP/sign" | Sort-Object Name).Name -join ','
+          if ($names -ne 'inbox.exe,inboxctl.exe') { throw 'Unexpected Windows signing inputs' }
+      - &azure-login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - &azure-sign
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82
+        with:
+          endpoint: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE }}
+          files-folder: ${{ runner.temp }}\sign
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          cache-dependencies: false
+          description: Inbox
+          description-url: https://github.com/anomalyco/crypt
+      - &verify-win
+        shell: pwsh
+        run: .github/release/verify-authenticode.ps1 -Folders "$env:RUNNER_TEMP/sign"
+      - id: upload
+        uses: *upload
+        with: {name: signed-win-bin, path: '${{ runner.temp }}/sign/', if-no-files-found: error}
+
+  package-win:
+    needs: [plan, sign-win-bin]
+    runs-on: windows-2025
+    env: *stamp
+    outputs:
+      setup: ${{ steps.setup.outputs.artifact-id }}
+      portable: ${{ steps.portable.outputs.artifact-id }}
+    steps:
+      - uses: *checkout
+        with: *source
+      - uses: *download
+        with: {artifact-ids: "${{ needs.sign-win-bin.outputs.artifact || 'missing' }}", path: target/release}
+      - shell: pwsh
+        run: |
+          ./scripts/bundle-win.ps1 -SkipBuild
+          Move-Item target/dist/*-setup.exe target/dist/Crypt-windows-x64-setup.exe
+          Move-Item target/dist/*.zip target/dist/Crypt-windows-x64.zip
+      - id: setup
+        uses: *upload
+        with: {name: unsigned-win-setup, path: target/dist/Crypt-windows-x64-setup.exe, if-no-files-found: error}
+      - id: portable
+        uses: *upload
+        with: {name: win-package, path: target/dist/Crypt-windows-x64.zip, if-no-files-found: error}
+
+  sign-win-setup:
+    needs: package-win
+    runs-on: windows-2025
+    environment: release
+    permissions: *sign
+    outputs: {artifact: '${{ steps.upload.outputs.artifact-id }}'}
+    steps:
+      - uses: *checkout
+        with: *boundary
+      - uses: *download
+        with: {artifact-ids: "${{ needs.package-win.outputs.setup || 'missing' }}", path: '${{ runner.temp }}/sign'}
+      - name: Require exactly the expected unsigned setup
+        shell: pwsh
+        run: |
+          if (((Get-ChildItem -Force "$env:RUNNER_TEMP/sign").Name -join ',') -ne 'Crypt-windows-x64-setup.exe') { throw 'Unexpected setup signing input' }
+      - *azure-login
+      - *azure-sign
+      - *verify-win
+      - id: upload
+        uses: *upload
+        with: {name: win-setup, path: '${{ runner.temp }}/sign/', if-no-files-found: error}
+
+  verify-win:
+    needs: [sign-win-setup, package-win]
+    runs-on: windows-2025
+    steps:
+      - uses: *checkout
+        with: *boundary
+      - uses: *download
+        with: {artifact-ids: "${{ needs.sign-win-setup.outputs.artifact || 'missing' }}", path: '${{ runner.temp }}/setup'}
+      - uses: *download
+        with: {artifact-ids: "${{ needs.package-win.outputs.portable || 'missing' }}", path: '${{ runner.temp }}/portable'}
+      - name: Verify the signed setup installs the same signed binaries as the ZIP
+        shell: pwsh
+        run: |
+          $setup = "$env:RUNNER_TEMP/setup/Crypt-windows-x64-setup.exe"
+          $install = "$env:RUNNER_TEMP/install"
+          $zip = "$env:RUNNER_TEMP/zip"
+          $reg = 'Software\CryptReleaseCheck'
+          .github/release/verify-authenticode.ps1 -Folders "$env:RUNNER_TEMP/setup"
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP/portable/Crypt-windows-x64.zip" -DestinationPath $zip
+          & $setup --install-dir $install --reg-root $reg --no-start-menu
+          if ($LASTEXITCODE -ne 0) { throw 'Installer failed' }
+          .github/release/verify-authenticode.ps1 -Folders @($zip, $install)
+          foreach ($name in 'inbox.exe','inboxctl.exe','Inbox.ico','README.txt') {
+            if ((Get-FileHash "$zip/$name").Hash -ne (Get-FileHash "$install/$name").Hash) { throw "$name differs" }
+          }
+          & $setup --uninstall --install-dir $install --reg-root $reg --no-start-menu
+          if ($LASTEXITCODE -ne 0 -or (Test-Path "$install/inbox.exe")) { throw 'Uninstall failed' }
+
+  publish:
+    needs: [plan, checks, sign-mac, verify-mac, linux, sign-win-setup, package-win, verify-win]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions: *sign
+    env: *stamp
+    steps:
+      - uses: *checkout
+        with: *boundary
+      - uses: *download
+        with:
+          artifact-ids: >-
+            ${{ needs.sign-mac.outputs.arm64 || 'missing' }},${{ needs.sign-mac.outputs.x64 || 'missing' }},
+            ${{ needs.linux.outputs.arm64 || 'missing' }},${{ needs.linux.outputs.x64 || 'missing' }},
+            ${{ needs.package-win.outputs.portable || 'missing' }},${{ needs.sign-win-setup.outputs.artifact || 'missing' }}
+          path: ${{ runner.temp }}/in
+      - *aws
+      - name: Sign metadata, upload, verify all remote bytes, then commit the channel
+        env: *aws-session
+        run: |
+          bash .github/release/with-secrets.sh CRYPT_RELEASE_SIGNING_KEY=crypt/release/RELEASE_SIGNING_KEY \
+            -- bash .github/release/publish.sh "$RUNNER_TEMP/in"

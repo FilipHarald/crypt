@@ -1,0 +1,201 @@
+//! Actions, once: a conversation's actions,
+//! where the open conversation sits in its list ("4 of 27"), Back, and the quick actions a
+//! row shows under the pointer.
+
+use inbox_core::{Hotkey, Key};
+use inbox_api::Summary;
+use rune::{El, Icon, Tx, icon, row, text};
+use rune_kit::{Kit, glyphs};
+
+use crate::host::Host;
+use crate::icons;
+use crate::mail::dir::Rights;
+use crate::mail::{Event, Item, Mail};
+use crate::theme::{self, ty, weight};
+
+pub struct Action {
+    /// The word on the button; it never changes, so nothing shifts when the state does.
+    pub word: &'static str,
+    /// What a screen reader and the tooltip say.
+    pub label: &'static str,
+    pub icon: &'static Icon,
+    pub key: Hotkey,
+    pub event: Event,
+}
+
+/// Reply, Archive, Delete, Star and Unread where the account allows them: a read-only or
+/// can't-send account's conversations offer only what works.
+pub fn actions(t: &Summary, rights: Rights) -> Vec<Action> {
+    let (starred, unread) = (t.facts.starred, t.facts.unread);
+    let all = [
+        Action { word: "Reply", label: "Reply", icon: &icons::REPLY, key: Hotkey::plain(Key::Char('r')), event: Event::OpenReply },
+        Action { word: crate::words::DONE, label: crate::words::ARCHIVE, icon: &icons::ARCHIVE, key: Hotkey::plain(Key::Char('e')), event: Event::Archive },
+        Action { word: "Delete", label: "Delete", icon: &icons::TRASH, key: Hotkey::plain(Key::Char('#')), event: Event::Delete },
+        Action {
+            word: "Star",
+            label: if starred { "Unstar" } else { "Star" },
+            icon: if starred { &glyphs::STAR_FILLED } else { &glyphs::STAR },
+            key: Hotkey::plain(Key::Char('s')),
+            event: Event::ToggleStar,
+        },
+        Action {
+            word: "Unread",
+            label: if unread { "Mark as read" } else { "Mark as unread" },
+            icon: &icons::ENVELOPE,
+            key: Hotkey::plain(Key::Char('u')),
+            event: Event::ToggleRead,
+        },
+    ];
+    let allowed = [rights.reply, rights.archive, rights.trash, rights.star, rights.read];
+    all.into_iter().zip(allowed).filter_map(|(a, ok)| ok.then_some(a)).collect()
+}
+
+/// The open conversation's actions on Column's line, in two groups: answering it (Reply, Reply
+/// all where more than one other person is on it, Forward, where the account can write) and dealing with it (Archive, Delete, Star,
+/// Unread, where the account allows them). Bands keep [`actions`]' five.
+pub fn reading_actions(t: &Summary, rights: Rights, can_write: bool, group: bool) -> Vec<Action> {
+    let mut out = Vec::new();
+    let mut rest = actions(t, rights).into_iter();
+    if rights.reply && can_write {
+        let reply = rest.next();
+        out.extend(reply);
+        // Reply all only where it reaches someone Reply doesn't.
+        if group {
+            out.push(Action { word: "Reply all", label: "Reply all", icon: &REPLY_ALL, key: Hotkey::plain(Key::Enter), event: Event::Compose(crate::compose::Mode::ReplyAll) });
+        }
+        out.push(Action { word: "Forward", label: "Forward", icon: &crate::parts::thread::FORWARD, key: Hotkey::plain(Key::Char('f')), event: Event::Compose(crate::compose::Mode::Forward) });
+    } else if rights.reply {
+        out.extend(rest.next());
+    }
+    out.extend(rest);
+    // Labels or folders: the command menu, with the words for them typed.
+    if rights.label {
+        out.push(Action { word: "Label", label: "Label…", icon: &crate::icons::TAG, key: Hotkey::plain(Key::Char('l')), event: Event::CommandsWith("Label as ".into()) });
+    } else if rights.move_to {
+        out.push(Action { word: "Move", label: "Move to…", icon: &glyphs::FOLDER, key: Hotkey::plain(Key::Char('v')), event: Event::CommandsWith("Move to ".into()) });
+    }
+    out
+}
+
+
+/// Reply all: the reply glyph with a second arrow behind it.
+pub static REPLY_ALL: Icon = Icon {
+    name: "inbox-reply-all",
+    view: 16.0,
+    body: r#"<path d="M8 4.5L4.5 8L8 11.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 4.5L1 8L4.5 11.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 8H10C12.5 8 14.5 9.8 14.5 12.3V12.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// Where the open conversation sits among its list's conversations: (1-based, total). Rows
+/// still to page in count as conversations.
+pub fn position(mail: &Mail) -> Option<(usize, usize)> {
+    // While search is open the results are the list.
+    if let Some(p) = mail.search_position() {
+        return Some(p);
+    }
+    let open = mail.open_key()?;
+    if mail.in_drafts() {
+        return mail.draft_open_at().map(|n| (n + 1, mail.draft_rows().len()));
+    }
+    let list = mail.list();
+    // Its place among the conversations (the list knows it for the rows it holds), and the
+    // engine's count of them, so the total doesn't move as rows page in (N4, entry 23).
+    let at = list.position(&crate::mail::Item::Thread(open.clone())).and_then(|i| list.ordinal(i));
+    let total = list.count.total.max(at.unwrap_or(0));
+    at.map(|a| (a, total))
+}
+
+fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname: &str, delta: i32) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .help(label.to_owned())
+        .shortcut_hint(keyname.to_owned())
+        .size(30.0, 30.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .child(icon(glyph, 14.0).color(i.muted).a11y_hidden())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Move(delta), tx));
+    k.interactive(b)
+}
+
+/// "4 of 27" with previous and next.
+pub fn position_control<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
+    let (at, n) = position(mail)?;
+    let i = theme::ink(k.dark);
+    Some(
+        row()
+            .key("position")
+            .gap(2.0)
+            .center_y()
+            .child(text(format!("{} of {}", crate::mail::dir::grouped(at), crate::mail::dir::grouped(n))).font(weight(ty::META, 450.0)).color(i.faint).mr(6.0))
+            .child(step::<S>(k, "previous", &glyphs::CHEVRON_UP, "Previous conversation", "K", -1))
+            .child(step::<S>(k, "next", &glyphs::CHEVRON_DOWN, "Next conversation", "J", 1)),
+    )
+}
+
+/// The two steps alone, without "3 of 40": a short window's band while a reply is open (109).
+pub fn step_buttons<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
+    position(mail)?;
+    Some(row().key("position").gap(2.0).center_y().child(step::<S>(k, "previous", &glyphs::CHEVRON_UP, "Previous conversation", "K", -1)).child(step::<S>(k, "next", &glyphs::CHEVRON_DOWN, "Next conversation", "J", 1)))
+}
+
+/// Back, named for where it goes: "‹ Inbox", with Esc beside it where keys show.
+/// Back as its chevron alone, where a short band needs the room for the subject (104).
+pub fn back_glyph<S: Host>(k: &Kit, place: &str) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("back")
+        .role("button")
+        .label(format!("Back to {place}"))
+        .help(format!("Back to {place}"))
+        .shortcut_hint("Esc")
+        .size(32.0, 32.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::BACK, 16.0).color(i.muted).a11y_hidden());
+    k.interactive(b).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::Back, tx))
+}
+
+fn quick<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname: &str, events: Vec<Event>) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .help(label.to_owned())
+        .shortcut_hint(keyname.to_owned())
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .child(icon(glyph, 15.0).color(i.muted).a11y_hidden())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            for e in &events {
+                s.send(e.clone(), tx);
+            }
+        });
+    k.interactive(b)
+}
+
+/// The quick actions a row shows under the pointer in its time's place: Done and Remind me, those
+/// the row's account allows. Done acts on that row and leaves the cursor where it is; Remind me
+/// asks when, so its row takes the cursor.
+pub fn hover_actions<S: Host>(k: &Kit, item: &Item, done: bool, remind: bool) -> El {
+    let mut r = row().key("quick").center_y();
+    if done {
+        r = r.child(quick::<S>(k, "quick-archive", &icons::ARCHIVE, crate::words::ARCHIVE, "E", vec![Event::ArchiveItem(item.clone())]));
+    }
+    if remind {
+        r = r.child(quick::<S>(k, "quick-remind", &icons::CLOCK, crate::words::REMIND, "H", vec![Event::Point(item.clone()), Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())]));
+    }
+    r
+}

@@ -1,0 +1,188 @@
+//! The window: the frame (zen), with the overlays (switcher, command menu, settings) and the
+//! notice over it.
+
+pub mod aside;
+pub mod places;
+pub mod zen;
+
+use rune::{Cx, El, Titlebar, Tx, col};
+
+use crate::app::App;
+use crate::parts::{commands, notice, settings};
+use crate::theme;
+
+/// The root's key.
+const ROOT: &str = "window";
+
+/// What the window's chrome takes: the traffic lights' room at the band's start (macOS), the
+/// caption buttons' at its end (Windows), and the window's size as last laid out.
+#[derive(Clone, Copy, Debug)]
+pub struct Chrome {
+    pub lights: f32,
+    pub trailing: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Where the notice centres, as (left edge, width): the list, or what took its place.
+pub fn notice_region(s: &App, width: f32) -> (f32, f32) {
+    (0.0, zen::arrange(s, width).main)
+}
+
+pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let mail = &s.mail;
+    // Drops land on the drawer only where this frame's layout shows it.
+    crate::parts::sidebar::begin_frame();
+    let settings = mail.settings();
+    let dark = settings.appearance.dark(cx.system_dark());
+    let look = theme::begin(cx, dark, settings.accent, mail.clock());
+    let k = theme::kit(look);
+    cx.caption_color(k.c.text_base);
+    // Text size scales the whole view, type and rows and controls together, as a browser's
+    // page zoom does; the band (and the traffic lights in its middle) scale with it.
+    let zoom = settings.text_size.scale();
+    cx.zoom(zoom);
+    inbox_html_rune::set_touch(cx.touch_controls());
+    // Sender HTML is painted at the pixels the frame will show it at.
+    s.html.set_scale(cx.env().scale * zoom);
+    let (width, height) = cx.layout_with(ROOT, |r| (r[2].round(), r[3].round())).unwrap_or((1280.0, 820.0));
+    let safe = cx.safe_area().map(|n| n / zoom);
+    // With the keyboard up there's no home indicator under the page.
+    #[cfg(target_arch = "wasm32")]
+    let safe = if crate::web::keyboard_up() { [safe[0], safe[1], 0.0, safe[3]] } else { safe };
+    theme::frame::set_safe(safe);
+    #[cfg(target_arch = "wasm32")]
+    theme::frame::set_caret(if cx.touch_controls() { cx.caret(crate::parts::compose::AREA_KEY).map(|r| r.map(|n| n / zoom)) } else { None });
+    let width = width - safe[1] - safe[3];
+    theme::frame::set_touch(cx.hover_none());
+    theme::frame::set_width(zen::arrange(s, width).main);
+    // The traffic lights have a strip of their own over the band's row of controls; a short
+    // window's band is one row with them in its middle.
+    let (head, top) = zen::head(height);
+    theme::frame::set_body(height - head);
+    let strip = if top < 20.0 { head } else { theme::LIGHTS } * zoom;
+    cx.set_titlebar(Titlebar::new(strip).traffic_lights(18.0, ((strip - 14.0) / 2.0).round()));
+    let chrome = Chrome { lights: cx.titlebar_inset(), trailing: cx.chrome_insets().trailing, width, height };
+    s.window_width.set(width);
+    // The reader's height, for the opened message's first tiles (App::sync_html).
+    s.window_height.set((height - head).max(1.0));
+    let body = zen::view(s, &k, chrome);
+    let mut layer = Vec::new();
+    crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_band(&k, mail, chrome), &mut layer);
+    commands::command_menu::<App>(&k, mail, &s.query, &mut layer);
+    // With no account the add steps are the page itself (places::welcome), not a sheet over it.
+    if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
+        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer);
+    }
+    settings::delete_label_dialog::<App>(&k, mail, chrome.height, &mut layer);
+    // A notice centres in the pane it's about, not across the rule between them (appearance
+    // 62): a draft's or a sent message's over the conversation, the rest over the list.
+    // Rows being dragged: their badge follows the pointer, over everything.
+    layer.extend(crate::parts::list::drag_badge(&k, mail));
+    layer.extend(notice::notice::<App>(&k, mail, &s.accounts, s.notice_timer.as_ref().map(|(_, t)| t), notice_region(s, chrome.width)));
+    // The mail couldn't be opened at all: say why where the list would be.
+    let body = match s.fault.filter(|_| !mail.ready()) {
+        Some(f) => fault_view(dark, f, s.profile_path(), s.profile_is_test()),
+        // The store is being checked at launch (native/launch.rs): not an empty app meanwhile.
+        None if crate::native::checking(s) => checking_view(dark),
+        None => body,
+    };
+    // The window coming forward asks every account for new mail (at most every 30 s; 2W7).
+    let root = col()
+        .key(ROOT)
+        .w_full()
+        .h_full()
+        .fill(theme::ink(dark).page)
+        .pl(safe[3])
+        .pr(safe[1])
+        .on_window_focus(|s: &mut App, focused: bool, _: &mut Tx| {
+            // The engine checks every 15 s only while the window is in front (native/).
+            crate::native::foreground(s, focused);
+            if focused {
+                s.check_mail(false);
+            } else {
+                // Gone to the back (another app, the Attach panel): what's written is kept now.
+                s.composer.save_if_dirty();
+            }
+        })
+        .on_drop_files(crate::app::dropped_files)
+        .on_key_up(crate::app::on_key_up)
+        .child(body);
+    rune_kit::root(root, layer)
+}
+
+/// The launch holds here while the engine checks a store it couldn't read (native/launch.rs).
+fn checking_view(dark: bool) -> El {
+    let i = theme::ink(dark);
+    col().key("checking").w_full().h_full().center().child(
+        col()
+            .w_full()
+            .max_w(460.0)
+            .px(24.0)
+            .gap(10.0)
+            .child(rune::text(crate::words::CHECKING_MAIL).font(theme::ty::CONTROL).color(i.text).wrap().w_full())
+            .child(rune::text(crate::words::CHECKING_MAIL_DETAIL).font(theme::ty::UI).color(i.muted).wrap().w_full()),
+    )
+}
+
+/// The mail couldn't be opened at all (the engine refused the profile): what's wrong and what
+/// to do, in plain words, with where the mail is kept. The faults that reach here: `Busy` (another
+/// copy holds the profile), `Invalid` (a profile from a newer version, or one this run can't
+/// use), `Storage` (SQLite can't open or update it), `Credentials` (the password store refused
+/// a cleanup) and `Closed` (the engine couldn't start).
+fn fault_view(dark: bool, f: inbox_api::Fault, path: &std::path::Path, test_run: bool) -> El {
+    use crate::native::Cannot;
+    use crate::words as w;
+    use inbox_api::Fault;
+    let i = theme::ink(dark);
+    // The engine can say which kind of folder it is (3N4): say that one, not both.
+    let check = crate::mailer::check_profile(path);
+    // First what the Mac's launch window decides by what is true (native/launch.rs `cannot`),
+    // in its words, so the window and this view never disagree; then what only this view says.
+    let (what, todo): (String, String) = match crate::native::cannot(path) {
+        // The engine's word since its round 8 (start_failure), as the Mac's window has it.
+        Some(Cannot::NewerVersion { .. }) => (w::NEWER_VERSION.into(), w::NEWER_VERSION_DETAIL.into()),
+        Some(Cannot::DiskFull) => (w::DISK_FULL_TITLE.into(), w::disk_full_detail(crate::native::free_text(path).as_deref())),
+        Some(Cannot::NotWritable(at)) => (w::NOT_WRITABLE_TITLE.into(), w::not_writable_detail(&at.display().to_string())),
+        Some(Cannot::Damaged) => (w::CANNOT_OPEN.into(), w::damaged_detail(&path.join("inbox.sqlite").display().to_string())),
+        None => {
+            let (what, todo) = match f {
+                // What's wrong with the folder is for the Mac it's on to say.
+                Fault::Invalid if cfg!(target_arch = "wasm32") => (concat!("The mail on ", mac!(), " couldn't be opened."), "Open Inbox there to see why."),
+                Fault::Busy => ("This mail is open in another copy of Inbox.", "Quit the other copy, then open this one again."),
+                // The Mac shows this in its own window at launch and ends there (native/mod.rs);
+                // this line is for where that window isn't shown first. One wording for both.
+                Fault::Invalid if matches!(check, inbox_api::ProfileCheck::NewerVersion { .. }) => (w::NEWER_VERSION, w::NEWER_VERSION_DETAIL),
+                // Mail this build reads, not damaged or newer (`cannot` ruled those out), refused
+                // on a test run: the engine opens only mail marked as a test profile there
+                // (worker.rs, the profile's fixture mark), so this is mail from a real Inbox.
+                Fault::Invalid if test_run && matches!(check, inbox_api::ProfileCheck::Ready { .. }) => (w::REAL_AS_TEST, w::REAL_AS_TEST_DETAIL),
+                Fault::Invalid if check == inbox_api::ProfileCheck::Unreadable => ("The folder below isn't mail Inbox made, so it wasn't opened or changed.", "Move it somewhere else, then open Inbox again to start fresh."),
+                Fault::Invalid => ("The folder below isn't mail Inbox made, so it can't be opened.", "Move it somewhere else, then open Inbox again to start fresh."),
+                // Damage seen on the way in: the engine marked the store to be checked (its
+                // check-on-open marker), and the next open repairs it.
+                Fault::Storage if path.join("check-on-open").exists() => (concat!("Inbox found a problem with the mail on ", mac!(), "."), concat!("Quit and reopen Inbox", mac!(there), " to repair it.")),
+                // Not the disk, the folder or the file (`cannot` ruled those out).
+                Fault::Storage => (concat!("The mail on ", mac!(), " couldn't be opened."), concat!("Quit Inbox", mac!(on), " and open it again.")),
+                Fault::Credentials => (w::CREDENTIALS_UNAVAILABLE_TITLE, w::CREDENTIALS_UNAVAILABLE_DETAIL),
+                _ => ("Inbox couldn't start.", concat!("Quit Inbox", mac!(on), " and open it again.")),
+            };
+            (what.into(), todo.into())
+        }
+    };
+    col()
+        .key("fault")
+        .w_full()
+        .h_full()
+        .center()
+        .child(
+            col()
+                .w_full()
+                .max_w(460.0)
+                .px(24.0)
+                .gap(10.0)
+                .child(rune::text(what).font(theme::ty::CONTROL).color(i.text).wrap().w_full())
+                .child(rune::text(todo).font(theme::ty::UI).color(i.muted).wrap().w_full())
+                .children((!cfg!(target_arch = "wasm32")).then(|| rune::text(path.display().to_string()).font(theme::ty::META).color(i.faint).wrap().selectable(true).w_full())),
+        )
+}

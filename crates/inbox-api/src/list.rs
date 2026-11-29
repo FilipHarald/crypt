@@ -1,0 +1,330 @@
+//! Lists, rows, search and what arrived.
+use crate::{Card, Count, LocalClock, PresetId, Route, Tab};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct Key {
+    pub account: String,
+    pub id: String,
+}
+impl Key {
+    /// Opaque, stable identity shared by row selection and reveal targets.
+    pub fn row_key(&self) -> String {
+        let escape = |s: &str| {
+            s.replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('/', "%2F")
+        };
+        format!("thread:{}:{}", escape(&self.account), escape(&self.id))
+    }
+    pub fn new(a: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            account: a.into(),
+            id: id.into(),
+        }
+    }
+}
+/// A mailbox's row changes since a revision, net per conversation, oldest first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChangeFeed {
+    /// The changed rows as they are now (every change but Left, up to 500), so a row read on
+    /// another device patches in place without asking again.
+    pub rows: Vec<Summary>,
+    /// The revision these bring the list to.
+    pub revision: u64,
+    pub changes: Vec<RowChange>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowChange {
+    pub key: Key,
+    pub kind: RowChangeKind,
+    /// The row's date now (the list's order key) and before (where it was).
+    pub date_ms: Option<i64>,
+    pub old_date_ms: Option<i64>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowChangeKind {
+    /// New in this mailbox: insert at date_ms.
+    Appeared,
+    /// Gone from it: remove.
+    Left,
+    /// Still here at a new date: move from old_date_ms to date_ms (and refresh).
+    Moved,
+    /// Still here, same place: refresh its facts (unread, star, preview, count).
+    Changed,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ViewQuery {
+    pub preset: PresetId,
+    pub route: Route,
+    pub epoch: u64,
+    pub after: Option<String>,
+    pub limit: usize,
+    pub at_revision: Option<u64>,
+}
+impl ViewQuery {
+    pub fn new(preset: PresetId) -> Self {
+        Self {
+            preset,
+            route: Route::default(),
+            epoch: 0,
+            after: None,
+            limit: 64,
+            at_revision: None,
+        }
+    }
+}
+/// A person on a list row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Participant {
+    /// Their clean display name; their whole address when they gave none. Never cut short.
+    pub name: String,
+    pub address: Option<String>,
+    /// One of the account's own addresses (its address or a send-as alias): word it "me".
+    pub me: bool,
+    /// True for a sender. False for a recipient, listed instead of the senders when every
+    /// message is the person's own (Sent, a reply not yet answered, provider drafts).
+    pub sender: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Summary {
+    pub key: Key,
+    /// Row facts: `date` (the newest message), `unread`/`unread_count`, `messages`,
+    /// `starred`, `attachment`, `draft`, `invite`, `sender` and `preview` (both clean),
+    /// `category` (the bundle; "People" is never bundled) and `basis` (why).
+    pub facts: Card,
+    /// The row's names joined for display: first names when several, "me" for the person,
+    /// the recipients when every message is the person's own. Prefer `people` to word it.
+    pub participants: String,
+    /// Senders in order of first appearance (up to 8), or the newest message's recipients
+    /// when every message is the person's own.
+    pub people: Vec<Participant>,
+    /// The person the row is about: the first sender who isn't the person, else the first
+    /// recipient. Clean, never "me".
+    pub lead: String,
+    pub mailboxes: Vec<String>,
+    pub fresh: bool,
+}
+/// Where a search matched, as UTF-8 byte ranges into the row's own strings, for highlighting.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Matches {
+    pub subject: Vec<(usize, usize)>,
+    pub sender: Vec<(usize, usize)>,
+    pub participants: Vec<(usize, usize)>,
+    pub preview: Vec<(usize, usize)>,
+    /// People in the conversation whose address matched (at most 8), with ranges into
+    /// `address`: show why a result matched when the name did not. Who wrote in it first
+    /// (`sender`), then who it only went to; never the person themself. The row's own facts say
+    /// who it is from, whatever matched.
+    pub addresses: Vec<AddressMatch>,
+    /// A short excerpt of the newest message body that matched (about 60 characters before
+    /// the match and 120 after, whitespace collapsed, "…" where cut), with its ranges. None
+    /// when no body matched (the match was in a name, subject or address).
+    pub body: Option<Excerpt>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressMatch {
+    pub name: String,
+    pub address: String,
+    pub ranges: Vec<(usize, usize)>,
+    /// They wrote a message in the conversation; false: it only went to them.
+    #[serde(default)]
+    pub sender: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Excerpt {
+    pub text: String,
+    pub ranges: Vec<(usize, usize)>,
+}
+/// An operator the search did not use, and why, so the app can say so ("before: needs a date
+/// like 2026-11-01"). Reasons: "badDate", "badAge", "unknownIs", "unknownHas", "noSuchMailbox".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    pub token: String,
+    #[serde(with = "inbox_domain::statics")]
+    pub reason: inbox_domain::statics::Text,
+}
+/// An action's (or its undo's) outcome over every message it took: `done` (made, or already so),
+/// `changed_elsewhere` (left as it is now: changed on the server or another device since; for
+/// an undo, no longer as the action left it), `refused` (the server said no), `gone`
+/// (deleted meanwhile), `pending` (still to send).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionSummary {
+    pub done: usize,
+    pub changed_elsewhere: usize,
+    pub refused: usize,
+    pub gone: usize,
+    pub pending: usize,
+    /// The same by conversation, as the notices count (round 9, the frame's note: "Archived
+    /// 4" counts conversations, so its summary must too). A conversation is pending while any of
+    /// its messages is, else refused if any was, else changed elsewhere if any was, else done
+    /// if any was done, else gone.
+    pub conversations: ConversationCounts,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationCounts {
+    pub done: usize,
+    pub changed_elsewhere: usize,
+    pub refused: usize,
+    pub gone: usize,
+    pub pending: usize,
+}
+/// One account's part of a bundled action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkPart {
+    pub account: String,
+    pub op: i64,
+    pub conversations: usize,
+    pub summary: ActionSummary,
+}
+/// A message that matched FindInConversation: ranges into its header's `sender` and into its
+/// Reader `text`. `loaded` false: its text isn't here yet and it matched by its preview
+/// (`text` ranges are then empty); open it to see where.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MessageMatch {
+    pub message: String,
+    pub sender: Vec<(usize, usize)>,
+    pub text: Vec<(usize, usize)>,
+    pub loaded: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// The conversation as a list row, with the same facts as View rows.
+    pub row: Summary,
+    pub matches: Matches,
+    /// Round 13: found by the provider's own search (SearchServer: IMAP SEARCH), not by this
+    /// Mac's index; false from SearchMail.
+    pub server: bool,
+}
+/// Round 13: SearchServer's answer: conversations the providers' own search found in the IMAP
+/// and Microsoft accounts of the scope (each hit server: true, newest first; messages not
+/// downloaded yet are fetched first, so every row opens), which accounts were searched, and
+/// which weren't with why (a Gmail account: its search isn't asked; "orNotOnServer",
+/// "filterNotOnServer", or the account's fault).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerSearch {
+    pub hits: Vec<SearchHit>,
+    pub searched: Vec<String>,
+    pub not_searched: Vec<(String, String)>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub revision: u64,
+    /// The first page's first `top` hits are top results (an exact subject, an exact sender,
+    /// mail from the people written to most): show them as such above the date-ordered ones,
+    /// which list them again in their place. 0 on later pages.
+    pub top: usize,
+    pub hits: Vec<SearchHit>,
+    /// Every matching conversation in the scope, not just this page, counted up to 1,000.
+    pub total: usize,
+    /// More than `total` match: say "more than 1,000".
+    pub more: bool,
+    pub next: Option<String>,
+    /// Messages not yet in the search index (a new version indexing existing mail): results
+    /// can be incomplete while this is above 0.
+    pub indexing: usize,
+    /// Mail changed since the first page. The order stays the first page's (no page repeats or
+    /// skips a conversation); rows show their current facts, and a conversation that is gone
+    /// is left out. Search again to see new matches.
+    pub changed: bool,
+    pub rejected: Vec<Rejected>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Stack {
+    #[serde(with = "inbox_domain::statics")]
+    pub id: inbox_domain::statics::Text,
+    #[serde(with = "inbox_domain::statics")]
+    pub name: inbox_domain::statics::Text,
+    pub count: Count,
+    pub senders: Vec<String>,
+    pub newest: i64,
+    pub archivable: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Row {
+    Heading {
+        key: String,
+        label: String,
+        count: usize,
+    },
+    Thread(Summary),
+    Stack(Stack),
+    More {
+        #[serde(with = "inbox_domain::statics")]
+        section: inbox_domain::statics::Text,
+        hidden: Count,
+    },
+    Member {
+        row: Summary,
+        #[serde(with = "inbox_domain::statics")]
+        stack: inbox_domain::statics::Text,
+        last: bool,
+    },
+}
+impl Row {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Heading { key, .. } => key.clone(),
+            Self::Thread(r) | Self::Member { row: r, .. } => r.key.row_key(),
+            Self::Stack(s) => format!("stack:{}", s.id),
+            Self::More { section, .. } => format!("more:{section}"),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Section {
+    #[serde(with = "inbox_domain::statics")]
+    pub id: inbox_domain::statics::Text,
+    #[serde(with = "inbox_domain::statics")]
+    pub name: inbox_domain::statics::Text,
+    pub count: Count,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListPage {
+    /// The position of `rows[0]` in the whole list (0 at the top): "3 of 401" after a reload
+    /// that starts further down, or after "Go to date" (ViewQuery.after = "date:<local midnight
+    /// UTC ms>", which lands on that day's heading or first conversation, or the next older).
+    pub first_ordinal: usize,
+    /// How many conversations are above rows[0] (headings, bundles and More rows not counted):
+    /// with `count.total`, "3 of 401" (the first conversation row is first_conversation + 1).
+    pub first_conversation: usize,
+    pub revision: u64,
+    pub epoch: u64,
+    pub clock: LocalClock,
+    pub title: String,
+    pub rows_total: usize,
+    pub count: Count,
+    pub rows: Vec<Row>,
+    pub next: Option<String>,
+    pub sections: Vec<Section>,
+    pub tabs: Vec<Tab>,
+    #[serde(default, with = "inbox_domain::statics::opt")]
+    pub active_tab: Option<inbox_domain::statics::Text>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Arrival {
+    pub seq: i64,
+    /// The conversation (open it with this key).
+    pub key: Key,
+    pub message: String,
+    /// The sender's clean name, else address.
+    pub from: String,
+    pub address: Option<String>,
+    pub subject: String,
+    pub preview: String,
+    /// When it arrived here, and the message's own date (UTC ms).
+    pub arrived_ms: i64,
+    pub date_ms: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArrivalPage {
+    pub items: Vec<Arrival>,
+    /// The newest seq there is: ask again with it.
+    pub last: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Target {
+    Thread(Key),
+    #[serde(with = "inbox_domain::statics")]
+    Stack(inbox_domain::statics::Text),
+}

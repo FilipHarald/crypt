@@ -1,0 +1,688 @@
+//! Independent WAL reader. It never needs the writer's connection to serve an existing view.
+use super::*;
+use inbox_store::Store;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, RwLock, mpsc},
+};
+type Result<T> = std::result::Result<T, Fault>;
+#[derive(Default)]
+pub(super) struct Meta {
+    pub states: RwLock<BTreeMap<String, SyncState>>,
+    pub warm: RwLock<BTreeMap<String, PrefetchStatus>>,
+    pub body: RwLock<HashMap<(Key, String), ContentState>>,
+    pub repairing: RwLock<std::collections::BTreeSet<String>>,
+    pub trouble: RwLock<BTreeMap<String, Trouble>>,
+    /// Per account: (repair pending, messages here, when counted). Both are full counts
+    /// (30 and 10 ms at 500,000 messages); the directory reuses them for 5 seconds.
+    #[allow(clippy::type_complexity, reason = "a cache entry read in one place")]
+    pub counts: RwLock<BTreeMap<String, (usize, (usize, Option<usize>), std::time::Instant)>>,
+    /// Per account: (UTC ms, messages here) seen while the directory was read, the last five
+    /// minutes, for the backfill pace.
+    pub pace: RwLock<BTreeMap<String, std::collections::VecDeque<(i64, usize)>>>,
+    /// The path as told (Download anyway aside), for DirectoryPage.network.
+    pub told_path: std::sync::atomic::AtomicU8,
+    /// The network path now (NetworkPath as path_code), for sync jobs already running.
+    pub path: std::sync::atomic::AtomicU8,
+    /// Download anyway is on (this session).
+    pub anyway: std::sync::atomic::AtomicBool,
+    /// The queries thread's own read-only store: taken away while the worker repairs the file
+    /// (damage met in this session), then given back.
+    pub store: std::sync::Mutex<Option<Store>>,
+    /// A repair is running: the directory answers the last good page marked repairing.
+    pub store_repairing: std::sync::atomic::AtomicBool,
+    pub last_directory: std::sync::Mutex<Option<DirectoryPage>>,
+    /// The profile's failed sign-in record (DirectoryPage.failed_sign_in), kept by the worker.
+    pub failed_sign_in: std::sync::Mutex<Option<FailedSignIn>>,
+    /// Accounts whose backfill stopped for a metered or low-data path.
+    pub paused: RwLock<std::collections::BTreeSet<String>>,
+}
+fn path_from(code: u8) -> NetworkPath {
+    match code {
+        1 => NetworkPath::Offline,
+        2 => NetworkPath::Metered,
+        3 => NetworkPath::Constrained,
+        4 => NetworkPath::Unmetered,
+        _ => NetworkPath::Unknown,
+    }
+}
+pub(super) fn path_code(p: NetworkPath) -> u8 {
+    match p {
+        NetworkPath::Unknown => 0,
+        NetworkPath::Offline => 1,
+        NetworkPath::Metered => 2,
+        NetworkPath::Constrained => 3,
+        NetworkPath::Unmetered => 4,
+    }
+}
+/// Why backfill waits on this path: a metered (expensive) one or Low Data Mode.
+pub(super) fn backfill_pause(code: u8) -> Option<&'static str> {
+    match code {
+        2 => Some("meteredNetwork"),
+        3 => Some("lowDataMode"),
+        _ => None,
+    }
+}
+/// Older mail isn't downloading for the path: paused (metered, Low Data Mode) or offline.
+fn waiting_path(meta: &Meta, a: &str) -> bool {
+    let code = meta.path.load(std::sync::atomic::Ordering::Relaxed);
+    code == path_code(NetworkPath::Offline) || (backfill_pause(code).is_some() && meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(a))
+}
+/// Forget an account's pace (a pause or an absence is not pace): measured afresh from the
+/// next download.
+pub(super) fn forget_pace(meta: &Meta, a: &str) {
+    meta.pace.write().unwrap_or_else(|p| p.into_inner()).remove(a);
+}
+/// Backfill time left from what remains and the pace seen while downloading (or the quota's,
+/// at first). None while nothing downloads (`partial` false: done, paused or offline), and the
+/// pace seen so far is dropped then, so minutes spent waiting never count as pace.
+fn eta(meta: &Meta, a: &str, google: bool, partial: bool, messages: usize, of_about: Option<usize>) -> Option<crate::api::BackfillEta> {
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut pace = meta.pace.write().unwrap_or_else(|p| p.into_inner());
+    let s = pace.entry(a.to_owned()).or_default();
+    if s.back().is_none_or(|(t, m)| *m != messages || now - t >= 2_000) {
+        s.push_back((now, messages));
+    }
+    while s.len() > 200 || s.front().is_some_and(|(t, _)| now - t > 300_000) {
+        s.pop_front();
+    }
+    if !partial {
+        s.clear();
+        return None;
+    }
+    let left = of_about?.saturating_sub(messages) as u64;
+    if left == 0 {
+        return None;
+    }
+    let per = if google { 20 } else { 0 };
+    let measured = match (s.front(), s.back()) {
+        (Some((t0, m0)), Some((t1, m1))) if t1 - t0 >= 20_000 && m1 > m0 => Some((m1 - m0) as f64 * 1000.0 / (t1 - t0) as f64),
+        _ => None,
+    };
+    let rate = measured.unwrap_or(if google { 95.0 / 20.0 } else { 25.0 });
+    Some(crate::api::BackfillEta { seconds: (left as f64 / rate).ceil() as u64, messages_left: left, units_left: left * per, updated_ms: now, measured: measured.is_some() })
+}
+pub(super) type Request = Option<(u64, Command)>;
+pub(super) fn run(
+    rx: mpsc::Receiver<Request>,
+    internal: tokio::sync::mpsc::Sender<worker::Push>,
+    ev: mpsc::Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    meta: Arc<Meta>,
+    // Each list asks for "now" afresh (`LocalClock::now`), so headings follow midnight.
+    _clock: LocalClock,
+) {
+    let mut context = None;
+    let mut snaps = list::Snapshots::default();
+    while let Ok(Some((id, c))) = rx.recv() {
+        let is_directory = matches!(c, Command::Directory);
+        let mut result = (|| {
+            if let Command::View(q) | Command::StackPreview { view: q, .. } = &c {
+                let next = (q.epoch, q.preset, q.route.scope.clone());
+                if context.as_ref() != Some(&next) {
+                    if q.preset == PresetId::Editorial {
+                        let (tx, ack) = tokio::sync::oneshot::channel();
+                        internal
+                            .blocking_send(worker::Push::Fresh {
+                                scope: list::scope(q).into(),
+                                ack: tx,
+                            })
+                            .map_err(|_| Fault::Closed)?;
+                        ack.blocking_recv().map_err(|_| Fault::Closed)??;
+                    }
+                    context = Some(next);
+                }
+            }
+            // While the worker repairs the file there is no store to read: the directory says
+            // so (the last good page, marked repairing; never an empty set), the rest waits.
+            let guard = meta.store.lock().unwrap_or_else(|p| p.into_inner());
+            let st = match guard.as_ref() {
+                Some(st) if !meta.store_repairing.load(std::sync::atomic::Ordering::Relaxed) => st,
+                _ => {
+                    return match c {
+                        Command::Directory => Ok(Answer::Directory(repairing_page(&meta))),
+                        _ => Err(Fault::Full),
+                    };
+                }
+            };
+            st.snapshot(|st, rev| {
+                Ok(match c {
+                    Command::People {
+                        account,
+                        query,
+                        limit,
+                    } => Answer::People(st.people(account.as_deref(), &query, limit)?),
+                    Command::Directory => {
+                        let page = directory(st, rev, &meta)?;
+                        *meta.last_directory.lock().unwrap_or_else(|p| p.into_inner()) = Some(page.clone());
+                        Answer::Directory(page)
+                    }
+                    Command::StackPreview { view, stack, limit } => {
+                        list::preview(st, &view, &stack, limit, rev)?
+                    }
+                    Command::View(q) => Answer::View(list::view(st, &q, LocalClock::now(), rev)?),
+                    Command::Reader { key, after } => {
+                        Answer::Reader(reader(st, rev, &meta, key, after.as_deref())?)
+                    }
+                    Command::Summaries { scope, keys } => Answer::Summaries(list::summaries(st, &scope, &keys)?),
+                    Command::MonthCounts { scope } => Answer::MonthCounts(st.month_counts(&scope, i64::from(LocalClock::now().offset_s) * 1000)?),
+                    Command::ListChanges { scope, since, limit } => {
+                        let feed = st.slot_changes(&scope, since, limit.clamp(1, 5000))?.filter(|(_, _, whole)| *whole).map(|(revision, v, _)| ChangeFeed {
+                            rows: vec![],
+
+                        revision,
+                        changes: v
+                            .into_iter()
+                            .map(|(a, id, kind, date, old)| RowChange {
+                                key: Key::new(a, id),
+                                kind: match kind.as_str() {
+                                    "appeared" => RowChangeKind::Appeared,
+                                    "left" => RowChangeKind::Left,
+                                    "moved" => RowChangeKind::Moved,
+                                    _ => RowChangeKind::Changed,
+                                },
+                                date_ms: date,
+                                old_date_ms: old,
+                            })
+                            .collect(),
+                    });
+                        // The rows as they are now, for the ones still in the mailbox: patch in place.
+                        Answer::Changes(match feed {
+                            Some(mut f) => {
+                                let keys: Vec<Key> = f.changes.iter().filter(|c| c.kind != RowChangeKind::Left).map(|c| c.key.clone()).collect();
+                                f.rows = list::summaries(st, &scope, &keys)?;
+                                Some(f)
+                            }
+                            None => None,
+                        })
+                    }
+                    Command::FindInConversation { key, text } => {
+                        if text.trim().is_empty() || text.len() > 1024 {
+                            return Err(Fault::Invalid);
+                        }
+                        let p = inbox_store::search::parse(&text, 0, 0);
+                        Answer::ConversationMatches(st.conversation_find(&key.account, &key.id, &p)?.into_iter().map(|(message, sender, text, loaded)| crate::api::MessageMatch { message, sender, text, loaded }).collect())
+                    }
+                    Command::ReaderTail { key } => Answer::Reader(reader_tail(st, rev, &meta, key, None, TAIL)?),
+                    Command::ReaderEarlier { key, before } => Answer::Reader(reader_tail(st, rev, &meta, key, Some(&before), 200)?),
+                    Command::ReaderWithBodies { key, after, bodies } => {
+                        let page = reader(st, rev, &meta, key.clone(), after.as_deref())?;
+                        let want: Vec<String> = match bodies {
+                            Some(v) => v.into_iter().filter(|m| page.messages.iter().any(|x| &x.header.id == m)).collect(),
+                            None => {
+                                let newest = page.messages.last().map(|m| m.header.id.clone());
+                                page.messages.iter().filter(|m| m.header.unread || Some(&m.header.id) == newest.as_ref()).map(|m| m.header.id.clone()).collect()
+                            }
+                        };
+                        let mut out = vec![];
+                        for m in want {
+                            // A body not here yet is None, as RichBody answers it.
+                            let b = st.html_bundle(&key.account, &key.id, &m, true).unwrap_or(None);
+                            out.push((m, b));
+                        }
+                        Answer::ReaderWithBodies { page, bodies: out }
+                    }
+                    Command::RichBody { key, message } => {
+                        Answer::RichBody(st.html_bundle(&key.account, &key.id, &message, true)?)
+                    }
+                    Command::Body { key, message } => {
+                        Answer::Body(st.html_original(&key.account, &key.id, &message)?)
+                    }
+                    Command::Locate(id) => Answer::Located(Key::new(st.thread_owner(&id)?, id)),
+                    Command::DraftRows { account, limit } => {
+                        Answer::DraftRows(st.draft_rows(account.as_deref(), limit.clamp(1, 500))?)
+                    }
+                    Command::Search(q) => Answer::Search(list::search(st, &q, LocalClock::now())?),
+                    Command::NewMail { after, limit } => {
+                        let (rows, last) = st.arrivals(after, limit.clamp(1, 500))?;
+                        let mut own: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                        let mut items = vec![];
+                        for v in rows {
+                            if !own.contains_key(&v.account) {
+                                own.insert(v.account.clone(), st.own_addresses(&v.account)?);
+                            }
+                            let mine = v.endpoint.as_deref().is_some_and(|e| own[&v.account].iter().any(|o| o.eq_ignore_ascii_case(e)));
+                            if mine {
+                                continue;
+                            }
+                            items.push(Arrival {
+                                seq: v.seq,
+                                from: inbox_store::text::best_name(&v.author, v.endpoint.as_deref()),
+                                address: v.endpoint,
+                                key: Key::new(v.account, v.conversation),
+                                message: v.entry,
+                                subject: v.subject,
+                                preview: inbox_store::text::preview(&v.preview, 200),
+                                arrived_ms: v.at_ms,
+                                date_ms: v.date_ms,
+                            });
+                        }
+                        Answer::Arrivals(ArrivalPage { items, last })
+                    }
+                    Command::SearchMail { text, scope, limit, after } => {
+                        Answer::SearchPage(list::search_page(st, &mut snaps, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
+                    }
+                    _ => return Err(Fault::Invalid),
+                })
+            })
+        })();
+        // Damage met by a read: the worker repairs now, in this session; the directory never
+        // answers an empty set meanwhile.
+        if result.is_err() && crate::api::DAMAGED.load(std::sync::atomic::Ordering::Relaxed) {
+            meta.store_repairing.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Nothing to do if the other side has gone: no one waits for this.
+            let _unheard = internal.try_send(worker::Push::Damaged);
+            if is_directory {
+                result = Ok(Answer::Directory(repairing_page(&meta)));
+            }
+        }
+        if ev.send(Event::Reply { id, result }).is_err() {
+            break;
+        }
+        wake();
+    }
+}
+/// The directory while a repair runs: the last good page (or an empty one before any), marked
+/// repairing, so the app holds on it rather than showing no accounts.
+fn repairing_page(meta: &Meta) -> DirectoryPage {
+    let mut p = meta.last_directory.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_else(|| DirectoryPage {
+        repairing: true,
+        network: path_from(meta.told_path.load(std::sync::atomic::Ordering::Relaxed)),
+        download_anyway: false,
+        disk_full: false,
+        damaged: true,
+        repaired: None,
+        failed_sign_in: meta.failed_sign_in.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        revision: 0,
+        accounts: vec![],
+        boxes: vec![],
+        unified: vec![],
+        inbox: Default::default(),
+        provider_inbox: None,
+        provider_starred: None,
+        starred: Default::default(),
+    });
+    p.repairing = true;
+    p.damaged = true;
+    p
+}
+pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<DirectoryPage> {
+    let cat = store.catalog()?;
+    let configs = store.imap_accounts()?;
+    let times = store.sync_times()?;
+    let accounts = cat
+        .accounts
+        .into_iter()
+        .map(|info| -> Result<Account> {
+            let perm = if info.kind == "synthetic" {
+                Authority::LocalOnly
+            } else {
+                Authority::Refused
+            };
+            let writes = store.write_rights(&info.id)?;
+            let authority = |yes| if yes { Authority::Remote } else { perm };
+            let server = if info.kind == "google" {
+                vec![
+                    if writes.read {
+                        "gmail.modify"
+                    } else {
+                        "gmail.readonly"
+                    }
+                    .into(),
+                    "labels".into(),
+                    "native-threads".into(),
+                    "history".into(),
+                ]
+            } else {
+                configs
+                    .iter()
+                    .find(|x| x.name == info.id)
+                    .map(|x| x.caps.split_whitespace().map(String::from).collect())
+                    .unwrap_or_default()
+            };
+            let sync = meta
+                .states
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&info.id)
+                .cloned()
+                .unwrap_or(SyncState::Idle);
+            let prefetch = meta
+                .warm
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&info.id)
+                .cloned()
+                .unwrap_or_default();
+            let backfill = match info.kind.as_str() {
+                "google" => {
+                    let p = store.progress(&info.id, source_gmail::STREAM)?;
+                    if p.checkpoint.is_none() && p.continuation.is_none() {
+                        BackfillState::NotStarted
+                    } else if source_gmail::inventory_pending(&p) {
+                        BackfillState::Partial
+                    } else {
+                        BackfillState::Complete
+                    }
+                }
+                "imap" => {
+                    let (n, started, done) = store.imap_inventory(&info.id)?;
+                    if started == 0 {
+                        BackfillState::NotStarted
+                    } else if done == n {
+                        BackfillState::Complete
+                    } else {
+                        BackfillState::Partial
+                    }
+                }
+                _ => BackfillState::Local,
+            };
+            let cached = meta.counts.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied().filter(|c| c.2.elapsed() < std::time::Duration::from_secs(5));
+            let (pending, (messages, of_about)) = match cached {
+                Some((p, m, _)) => (p, m),
+                None => {
+                    let v = (store.repair_pending(&info.id)?, store.inventory(&info.id)?);
+                    meta.counts.write().unwrap_or_else(|p| p.into_inner()).insert(info.id.clone(), (v.0, v.1, std::time::Instant::now()));
+                    v
+                }
+            };
+            let repair = RepairStatus {
+                pending,
+                active: meta.repairing.read().unwrap_or_else(|p| p.into_inner()).contains(&info.id),
+            };
+            let mut identities = store.identities(&info.id)?;
+            for i in &mut identities {
+                if !i.signature_html.is_empty() {
+                    i.signature = inbox_core::html_to_text(&i.signature_html).trim().to_owned();
+                }
+            }
+            let identity_facts = store.identity_facts(&info.id)?;
+            let can_send = store.send_enabled(&info.id)?;
+            // Round 13: no trouble reading, but the server won't take mail to send
+            // (submissionDisabled, kept until a send goes): said as the account's trouble.
+            let trouble = match meta.trouble.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied() {
+                Some(t) => Some(t),
+                None => store.send_blocked(&info.id)?.map(|(since, reason)| Trouble { kind: crate::api::TroubleKind::ServerRefusing, since_ms: since, attempts: 1, next_attempt_ms: None, reason: Some(if reason == "submissionDisabled" { "submissionDisabled" } else { "sendingBlocked" }) }),
+            };
+            let pending_changes = store.pending_changes(&info.id)?;
+            // Round 13: a Microsoft account is said as one, with its registration's name.
+            let microsoft_registration = store.ms_registration_of(&info.id)?;
+            let mut info = info;
+            if microsoft_registration.is_some() {
+                info.kind = "microsoft".into();
+            }
+            let step_check = store.step_check(&info.id)?.map(|(at, ok, rows)| {
+                let names: std::collections::HashMap<String, String> = cat.boxes.iter().filter(|b| b.account == info.id).map(|b| (b.id.clone(), b.name.clone())).collect();
+                crate::api::step_from(at, ok, rows, &names)
+            });
+            Ok(Account {
+                step_check,
+                client_adoption: store.adoption(&info.id)?.filter(|a| a.state != "done").map(|a| crate::api::ClientAdoption { trying: a.state == "trying", reason: a.reason, tries: a.tries.clamp(0, u32::MAX as i64) as u32 }),
+                old_grant: store.revoke_offer(&info.id)?.map(|o| crate::api::OldGrant { client: o.old_config.strip_prefix(inbox_store::google_clients::CLIENT_PREFIX).and_then(|id| store.google_client(id).ok().flatten()).map(|c| c.name), since_ms: o.at_ms }),
+                google_client: store.client_name_of(&info.id)?,
+                microsoft_registration,
+                pending_changes,
+                send_limit: store.send_limits(&info.id)?.map(|v| v.0),
+                trouble,
+                inventory: Inventory {
+                    messages,
+                    of_about: of_about.map(|v| v.max(messages)),
+                    eta: eta(meta, &info.id, info.kind == "google", matches!(backfill, BackfillState::Partial | BackfillState::NotStarted) && !waiting_path(meta, &info.id), messages, of_about),
+                    paused: backfill_pause(meta.path.load(std::sync::atomic::Ordering::Relaxed)).filter(|_| meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(&info.id)),
+                    missing_since: if info.kind == "google" && backfill == BackfillState::Partial {
+                        source_gmail::front_missing(&store.progress(&info.id, source_gmail::STREAM)?, &store.progress(&info.id, source_gmail::FRONT_STREAM)?)
+                    } else {
+                        None
+                    },
+                },
+                repair,
+                identities,
+                identity_facts,
+                backfill,
+                last_checked_ms: store
+                    .last_check(&info.id)?
+                    .or_else(|| times.get(&info.id).copied()),
+                last_synced_ms: times.get(&info.id).copied(),
+                info,
+                prefetch,
+                sync,
+                rights: Capabilities {
+                    can_send,
+                    open: true,
+                    mark: authority(writes.read),
+                    star: authority(writes.star),
+                    archive: authority(writes.archive.is_some()),
+                    trash: authority(writes.trash.is_some()),
+                    remote_writes: writes.read || writes.star || !writes.folders.is_empty(),
+                    server,
+                },
+                write_rights: writes,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Per mailbox: can older mail still arrive? Gmail and the demo answer per account, IMAP per
+    // folder from its own checkpoint. Sent and Drafts never count unread.
+    use inbox_store::projection::BoxBackfill as F;
+    let mut boxes = cat.boxes;
+    let assigned = store.assigned_roles()?;
+    let suggestions: Vec<(String, &'static str, String)> = boxes
+        .iter()
+        .filter(|b| b.role == "custom" && accounts.iter().any(|a| a.info.id == b.account && matches!(a.info.kind.as_str(), "imap" | "microsoft")))
+        .filter_map(|b| inbox_store::roles::suggest(&b.name).map(|r| (b.account.clone(), r, b.id.clone())))
+        .filter(|(a, r, _)| !boxes.iter().any(|x| &x.account == a && x.role == *r))
+        .collect();
+    for b in &mut boxes {
+        b.assigned = assigned.iter().any(|(a, x)| *a == b.account && *x == b.id);
+        b.suggested_role = suggestions.iter().find(|(a, _, x)| *a == b.account && *x == b.id).map(|(_, r, _)| r.to_string());
+        let Some(a) = accounts.iter().find(|a| a.info.id == b.account) else { continue };
+        b.backfill = match (a.info.kind.as_str(), a.backfill) {
+            (_, BackfillState::Local) => F::Complete,
+            ("imap", _) => {
+                let p = store.progress(&b.account, &b.id)?;
+                match (p.checkpoint.is_some(), p.continuation.is_some()) {
+                    (true, false) => F::Complete,
+                    (false, false) if a.last_synced_ms.is_none() => F::Unknown,
+                    (false, false) if a.backfill == BackfillState::Complete => F::Complete,
+                    _ => F::Pending,
+                }
+            }
+            (_, BackfillState::Complete) => F::Complete,
+            (_, BackfillState::NotStarted) if a.last_synced_ms.is_none() => F::Unknown,
+            _ => F::Pending,
+        };
+        if matches!(b.role.as_str(), "sent" | "drafts") {
+            b.count.unread = 0;
+        }
+        // Round 12: the provider's figure only while older mail is still to come.
+        if b.backfill == F::Complete {
+            (b.provider, b.provider_unit) = (None, None);
+        }
+        if (b.role == "drafts" || b.role == "sent")
+            && let Some(p) = &mut b.provider
+        {
+            p.unread = 0;
+        }
+    }
+    let mut unified = cat.unified;
+    for u in &mut unified {
+        let members: Vec<F> = if u.role == "all" || u.role == "inbox" || u.role == "flagged" {
+            accounts.iter().map(|a| match a.backfill {
+                BackfillState::Local | BackfillState::Complete => F::Complete,
+                BackfillState::NotStarted if a.last_synced_ms.is_none() => F::Unknown,
+                _ => F::Pending,
+            }).collect()
+        } else {
+            boxes.iter().filter(|b| b.role == u.role).map(|b| b.backfill).collect()
+        };
+        u.backfill = if members.contains(&F::Pending) {
+            F::Pending
+        } else if members.iter().all(|m| *m == F::Complete) {
+            F::Complete
+        } else {
+            F::Unknown
+        };
+        // Round 12: across accounts, the provider's figure where a pass runs and the local one
+        // elsewhere; given only when some account's pass gives one.
+        if u.backfill == F::Pending && matches!(u.role.as_str(), "inbox" | "flagged" | "all" | "junk" | "trash") {
+            let members: Vec<&BoxInfo> = boxes.iter().filter(|b| b.role == u.role && !b.account.is_empty()).collect();
+            if members.iter().any(|b| b.provider.is_some()) {
+                let total = members.iter().map(|b| b.provider.as_ref().map_or(b.count.total, |p| p.total)).sum();
+                let unread = members.iter().map(|b| b.provider.as_ref().map_or(b.count.unread, |p| p.unread)).sum();
+                let units: std::collections::BTreeSet<&str> = members.iter().filter_map(|b| b.provider_unit).collect();
+                u.provider = Some(Count { total, unread });
+                u.provider_unit = Some(if units.len() == 1 { units.into_iter().next().unwrap_or("conversations") } else { "mixed" });
+            }
+        }
+        if matches!(u.role.as_str(), "sent" | "drafts") {
+            u.count.unread = 0;
+        }
+    }
+    let place = |role: &str| unified.iter().find(|u| u.role == role).and_then(|u| u.provider.clone());
+    let (provider_inbox, provider_starred) = (place("inbox"), place("flagged"));
+    Ok(DirectoryPage {
+        repairing: false,
+        network: path_from(meta.told_path.load(std::sync::atomic::Ordering::Relaxed)),
+        disk_full: crate::api::DISK_FULL.load(std::sync::atomic::Ordering::Relaxed),
+        download_anyway: meta.anyway.load(std::sync::atomic::Ordering::Relaxed),
+        damaged: crate::api::DAMAGED.load(std::sync::atomic::Ordering::Relaxed),
+        repaired: store.last_repair()?,
+        failed_sign_in: meta.failed_sign_in.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        revision,
+        accounts,
+        boxes,
+        unified,
+        provider_inbox,
+        provider_starred,
+        inbox: cat.inbox,
+        starred: cat.starred,
+    })
+}
+/// Messages a Reader page holds (a 5,000-message conversation was 313 pages of 16).
+const READER_PAGE: usize = 200;
+/// The newest messages ReaderTail shows first.
+pub(super) const TAIL: usize = 50;
+pub(super) fn reader(
+    store: &Store,
+    revision: u64,
+    meta: &Meta,
+    key: Key,
+    after: Option<&str>,
+) -> Result<ReaderPage> {
+    let (title, total, headers) = store.message_page(&key.account, &key.id, after, READER_PAGE)?;
+    let next = if headers.len() == READER_PAGE {
+        headers.last().map(|h| h.id.clone())
+    } else {
+        None
+    };
+    reader_page(store, revision, meta, key, title, total, headers, next, after.map(str::to_owned))
+}
+/// The newest `size` messages before `before` (None: the conversation's end), and `earlier`:
+/// the cursor for the ones before them (ReaderEarlier), None at the start.
+pub(super) fn reader_tail(store: &Store, revision: u64, meta: &Meta, key: Key, before: Option<&str>, size: usize) -> Result<ReaderPage> {
+    let (title, total, headers, more) = store.message_page_tail(&key.account, &key.id, before, size)?;
+    let earlier = if more { headers.first().map(|h| h.id.clone()) } else { None };
+    let mut page = reader_page(store, revision, meta, key, title, total, headers, None, None)?;
+    page.earlier = earlier;
+    Ok(page)
+}
+#[allow(clippy::too_many_arguments)]
+fn reader_page(
+    store: &Store,
+    revision: u64,
+    meta: &Meta,
+    key: Key,
+    title: String,
+    total: usize,
+    headers: Vec<inbox_store::projection::Header>,
+    next: Option<String>,
+    start: Option<String>,
+) -> Result<ReaderPage> {
+    let mut owners = store
+        .identities(&key.account)?
+        .into_iter()
+        .map(|i| i.address)
+        .collect::<Vec<_>>();
+    owners.extend(store.own_address(&key.account)?);
+    let messages = headers
+        .into_iter()
+        .map(|header| {
+            let k = (key.clone(), header.id.clone());
+            let content = if header.text.is_some() || header.mime.is_none() {
+                ContentState::Loaded
+            } else if !header.fetchable {
+                ContentState::Failed(Fault::Invalid)
+            } else {
+                meta.body
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&k)
+                    .cloned()
+                    .unwrap_or(ContentState::NotLoaded)
+            };
+            let mut header = header;
+            header.preview = inbox_store::text::preview(&header.preview, 300);
+            let text = if header.text.is_some() {
+                TextState::Here
+            } else if header.mime.is_none() {
+                TextState::NoText
+            } else {
+                // Gmail's metadata-only placeholder stands for the whole message.
+                TextState::NotFetched { parts_known: header.mime.as_deref() != Some("message/rfc822") }
+            };
+            let text_cut = store.text_cut(&key.account, &header.id).ok().flatten().map(|(part, shown_bytes, total_bytes)| TextCut { part, shown_bytes, total_bytes });
+            let authenticated_domain = store.authenticated_domain(&key.account, &header.id).ok().flatten();
+            let markup = store.markup(&key.account, &header.id).unwrap_or_default().into_iter().map(|f| crate::api::Markup {
+                sender_match: f.domain.as_ref().and_then(|d| authenticated_domain.as_ref().map(|a| a == d)),
+                kind: f.kind,
+                name: f.name,
+                target: f.target,
+                domain: f.domain,
+            }).collect();
+            let from_raw = header.from.name.clone();
+            let clean = |p: &mut inbox_store::projection::Person| {
+                if let Some(n) = inbox_store::text::clean_name(&p.name, p.address.as_deref()) {
+                    p.name = n;
+                }
+            };
+            clean(&mut header.from);
+            header.to.iter_mut().for_each(clean);
+            header.cc.iter_mut().for_each(clean);
+            ReaderMessage {
+                text,
+                from_me: !inbox_store::text::relayed(&from_raw)
+                    && header
+                        .from
+                        .address
+                        .as_deref()
+                        .is_some_and(|a| owners.iter().any(|b| a.eq_ignore_ascii_case(b))),
+                header,
+                content,
+                from_raw,
+                text_cut,
+                markup,
+                authenticated_domain,
+            }
+        })
+        .collect();
+    let states = meta.body.read().unwrap_or_else(|e| e.into_inner());
+    let mut failures = states.iter().filter_map(|((k, _), s)| match s {
+        ContentState::Failed(f) if k == &key => Some(*f),
+        _ => None,
+    });
+    let failure = failures.next();
+    let failed = usize::from(failure.is_some()) + failures.count();
+    Ok(ReaderPage {
+        failed,
+        failure,
+        ready: store.reader_ready(&key.account, &key.id)?,
+        start,
+        earlier: None,
+        focus: None,
+        key,
+        title,
+        revision,
+        total,
+        messages,
+        next,
+    })
+}

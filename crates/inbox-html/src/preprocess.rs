@@ -1,0 +1,1723 @@
+//! HTML email normalization, sanitization, blocked-image alt chips, dark-mode classification,
+//! and standalone sanitized HTML export.
+
+use crate::net::{InlinePart, normalize_cid};
+use std::collections::HashMap;
+
+/// Structural appearance classification of an HTML email used by DarkModePolicy::Auto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmailAppearance {
+    /// No explicit author background or dark-text color overrides; adapts cleanly to light or dark.
+    Unstyled,
+    /// Declares prefers-color-scheme: dark or color-scheme: ... dark.
+    DarkAware,
+    /// Explicitly styled with a dark outer background (e.g., dark notification card or dark hero).
+    DarkDesigned,
+    /// Styled for light backgrounds or sets hardcoded dark text without dark-mode rules.
+    LightDesigned,
+}
+
+pub(crate) struct PreprocessedHtml {
+    pub html: String,
+    pub blocked_img_urls: Vec<String>,
+    /// The blocked pictures nobody would see: tracking pixels (2 px or less) and hidden ones.
+    pub tracker_urls: Vec<String>,
+    pub expected_text_chars: usize,
+    pub expected_alt_count: usize,
+}
+
+/// The `>` that ends the tag starting at `start`, as the HTML tokenizer finds it: a quote opens a
+/// quoted value only right after `=` (white space allowed between); anywhere else (`</a b=x'>`,
+/// `<i c=y'>`) it's part of an unquoted value or a name, and `>` still ends the tag. Reading
+/// every quote as a value's start had the string pass skip past tags html5ever builds (round 8's
+/// attacker hid tracking pixels that way).
+fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    let mut after_eq = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if (b == b'"' || b == b'\'') && after_eq {
+            quote = Some(b);
+            after_eq = false;
+        } else if b == b'>' {
+            return Some(i);
+        } else if b == b'=' {
+            after_eq = true;
+        } else if !b.is_ascii_whitespace() {
+            after_eq = false;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the comment starting at `i` (`<!--`) ends, past its `-->`, as HTML5 reads it: `<!-->` and
+/// `<!--->` are whole (empty) comments, and `--!>` also ends one. None when it never ends.
+fn comment_end(s: &str, i: usize) -> Option<usize> {
+    let body = &s[i + 4..];
+    if body.starts_with('>') {
+        return Some(i + 5);
+    }
+    if body.starts_with("->") {
+        return Some(i + 6);
+    }
+    let a = body.find("-->").map(|e| e + 3);
+    let b = body.find("--!>").map(|e| e + 4);
+    let end = match (a, b) {
+        (Some(x), Some(y)) => x.min(y),
+        (x, y) => x.or(y)?,
+    };
+    Some(i + 4 + end)
+}
+
+fn find_closing_tag(s: &str, start: usize, tag: &str) -> Option<(usize, usize)> {
+    let pat = format!("</{tag}");
+    let rest = &s[start..];
+    let mut pos = 0;
+    while let Some(rel) = rest[pos..].find('<') {
+        let idx = pos + rel;
+        if rest.len() >= idx + pat.len()
+            // Bytes, not a str slice: idx + pat.len() can fall inside a character ("</ו", a
+            // sender's U+FFFD), which panicked (the reader's fuzz, round 16: 72 of 5,000).
+            && rest.as_bytes()[idx..idx + pat.len()].eq_ignore_ascii_case(pat.as_bytes())
+            && let Some(gt) = rest[idx..].find('>')
+        {
+            return Some((start + idx, start + idx + gt + 1));
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+fn parse_attrs(attr_str: &str) -> Vec<(String, String)> {
+    let bytes = attr_str.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = attr_str[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let v = attr_str[vstart..i].to_string();
+                if i < bytes.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                attr_str[vstart..i].to_string()
+            }
+        } else {
+            String::new()
+        };
+        out.push((name, val));
+    }
+    out
+}
+
+fn attr_val<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// Whether `s` begins with `prefix`, ignoring ASCII case (never slicing inside a character).
+fn starts_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+pub(crate) fn is_remote_url(url: &str) -> bool {
+    let t = url.trim();
+    starts_ci(t, "http://")
+        || starts_ci(t, "https://")
+        || t.starts_with("//")
+}
+
+pub(crate) fn is_safe_link_url(url: &str) -> bool {
+    let t = url.trim();
+    starts_ci(t, "https://")
+        || starts_ci(t, "http://")
+        || starts_ci(t, "mailto:")
+        || starts_ci(t, "tel:")
+        || crate::guard::reader_link(t)
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    // Numeric references first (`&#44;`, `&#x2019;`): a picture's description often has them.
+    // A description escaped twice (`&amp;#x27;`) reads as its sender meant.
+    let once = s.replace("&amp;#", "&#");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = once.as_str();
+    while let Some(at) = rest.find("&#") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 2..];
+        let end = tail.find(';').filter(|&e| e <= 8);
+        let ch = end.and_then(|e| {
+            let n = &tail[..e];
+            let v = match n.strip_prefix(['x', 'X']) {
+                Some(h) => u32::from_str_radix(h, 16).ok(),
+                None => n.parse().ok(),
+            };
+            v.and_then(char::from_u32)
+        });
+        match (end, ch) {
+            (Some(e), Some(c)) => {
+                out.push(c);
+                rest = &tail[e + 1..];
+            }
+            _ => {
+                out.push_str("&#");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    // The named references descriptions use most.
+    const NAMED: [(&str, &str); 16] = [
+        ("&rarr;", "→"), ("&larr;", "←"), ("&mdash;", "—"), ("&ndash;", "–"),
+        ("&hellip;", "…"), ("&rsquo;", "’"), ("&lsquo;", "‘"), ("&ldquo;", "“"),
+        ("&rdquo;", "”"), ("&copy;", "©"), ("&reg;", "®"), ("&trade;", "™"),
+        ("&bull;", "•"), ("&middot;", "·"), ("&times;", "×"), ("&eacute;", "é"),
+    ];
+    for (k, v) in NAMED {
+        if out.contains(k) {
+            out = out.replace(k, v);
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A blocked picture's place, at the size the sender gave it (its own CSS width when it has one,
+/// never wider than its container, the given proportions), quiet, with its description when
+/// there's room.
+fn reserved_box(attrs: &[(String, String)], w: u32, h: u32, alt: &str) -> String {
+    let style = attr_val(attrs, "style").unwrap_or("").to_ascii_lowercase();
+    let decl = |name: &str| {
+        style.split(';').filter_map(|d| d.split_once(':')).find(|(k, _)| k.trim() == name).map(|(_, v)| v.trim().trim_end_matches("!important").trim().to_owned())
+    };
+    let block = decl("display").is_some_and(|d| d == "block") || attr_val(attrs, "align").is_some();
+    let width = decl("width").filter(|v| !v.is_empty() && v != "auto").unwrap_or_else(|| format!("{w}px"));
+    let radius = decl("border-radius").unwrap_or_else(|| "4px".to_owned());
+    // A logo-sized picture with nothing to say is marked: when it's all its row or cell holds,
+    // `ground::collapse_hidden_pictures` takes it and the row (the reader's ask); beside other
+    // content it keeps its slot. (An icon smaller than that is never marked.)
+    let logo = alt.is_empty() && h <= LOGO_HEIGHT && w > 36 && h > 16;
+    let quiet = w >= 48 && h >= 48;
+    // Its description shows whenever one line of it fits: on one line, small, when the box is
+    // short or narrow (a logo in a coloured band, in the band's own ink), wrapped when there's room.
+    let line = !alt.is_empty() && h >= 16 && w >= 40;
+    // A tall picture (a hero, a poster) waits as a band with its description on one line, not an
+    // outline as tall as the picture: the mail's words start on the first screen.
+    let band = h > TALL_PICTURE && w >= TALL_MIN_WIDTH && std::env::var_os("INBOX_HTML_NO_BANDS").is_none();
+    let compact = line && (band || !(quiet && h >= 40 && w >= 120));
+    let shape = if band { format!("height:{BAND}px") } else { format!("aspect-ratio:{w} / {h}") };
+    let mut s = format!(
+        "<span data-inbox-blocked-img=\"1\"{}{} style=\"display:{};box-sizing:border-box !important;width:{width} !important;max-width:100% !important;{shape} !important;vertical-align:middle;overflow:hidden;border-radius:{radius};",
+        if logo { " data-inbox-logo=\"1\"" } else { "" },
+        "",
+        if block { "flex" } else { "inline-flex" }
+    );
+    if quiet {
+        // An outline, no fill (appearance 89: a promotion opened as a wall of grey boxes).
+        s.push_str("align-items:center;justify-content:center;padding:6px 10px;background:none;border:1px solid rgba(127,127,127,0.30);color:#64748b;font-size:13px;line-height:18px;text-align:center;");
+    } else if compact {
+        s.push_str("align-items:center;justify-content:center;padding:0 6px;background:none;border:1px solid rgba(127,127,127,0.30);");
+    }
+    if compact {
+        // The caption adds nothing to the box's narrowest width (`width:0`, then the box's
+        // width): kept on one line, it made a picture's table cell, and its table, as wide as
+        // its words (a 600 pt design ran 850 pt past its pane).
+        s.push_str("\"><span style=\"display:block;width:0;min-width:100%;font-size:11px;line-height:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0.75;text-align:center;\">");
+        s.push_str(&escape_html_text(alt));
+        s.push_str("</span></span>");
+        return s;
+    }
+    s.push_str("\">");
+    if line {
+        s.push_str(&escape_html_text(alt));
+    }
+    s.push_str("</span>");
+    s
+}
+
+/// What stands in for a picture (`inner`, a span) with the picture's class and id, and the
+/// sender's own `display:none` last in its style: their rules that show and hide pictures (a
+/// logo's light and dark twins swapped under `prefers-color-scheme: dark`) reach it, or both
+/// twins showed. The stand-in's size is `!important` in its own style, so a rule sizing the
+/// picture by its class (`width:auto`) doesn't reshape it. (A wrapper span carrying the class
+/// instead, `display:contents` or inline, made Blitz keep stale layout parents when a media
+/// query flipped its display between widths: its debug assertion in `resolve.rs`.)
+fn with_sender_hooks(attrs: &[(String, String)], inner: String) -> String {
+    let mut hooks = String::new();
+    for name in ["class", "id"] {
+        if let Some(v) = attr_val(attrs, name).map(str::trim).filter(|v| !v.is_empty()) {
+            hooks.push_str(&format!(" {name}=\"{}\"", escape_html_text(v)));
+        }
+    }
+    let hidden = hidden_by_sender(attrs);
+    let Some(rest) = inner.strip_prefix("<span") else { return inner };
+    let mut out = format!("<span{hooks}{rest}");
+    if hidden && let Some(at) = out.find("style=\"") {
+        let start = at + 7;
+        if let Some(end) = out[start..].find('"') {
+            out.insert_str(start + end, "display:none;");
+        }
+    }
+    out
+}
+
+/// The sender hides the picture in its own style (`display:none`).
+fn hidden_by_sender(attrs: &[(String, String)]) -> bool {
+    attr_val(attrs, "style").is_some_and(|s| s.to_ascii_lowercase().replace(' ', "").contains("display:none"))
+}
+
+/// A blocked picture taller than this (CSS px), and at least `TALL_MIN_WIDTH` wide, waits as a
+/// band `BAND` tall.
+const TALL_PICTURE: u32 = 120;
+const TALL_MIN_WIDTH: u32 = 100;
+const BAND: u32 = 40;
+
+/// A blocked picture with no description this short or shorter (CSS px) is a logo or an icon.
+const LOGO_HEIGHT: u32 = 60;
+
+/// What a blocked picture that shows nothing becomes.
+const HIDDEN_PICTURE: &str = "<span data-inbox-blocked-img=\"1\" style=\"display:none;\"></span>";
+
+/// Pictures at least this wide (CSS pixels) are content, not decoration.
+const WIDE_PICTURE: u32 = 300;
+
+fn parse_px_dim(s: Option<&str>) -> Option<u32> {
+    let raw = s?.trim().trim_end_matches("px").trim();
+    raw.parse::<f32>().ok().map(|v| v.max(0.0).round() as u32)
+}
+
+fn font_size_to_css(sz: &str) -> Option<&'static str> {
+    match sz.trim() {
+        "1" => Some("10px"),
+        "2" => Some("13px"),
+        "3" => Some("16px"),
+        "4" => Some("18px"),
+        "5" => Some("24px"),
+        "6" => Some("32px"),
+        "7" => Some("48px"),
+        _ => None,
+    }
+}
+
+fn parse_hex_luminance(raw: &str) -> Option<f32> {
+    // ASCII only: a fixed-width slice of "#aéaaa" (6 bytes) cut its "é".
+    let hex = raw.trim().strip_prefix('#').filter(|h| h.is_ascii())?;
+    let (r, g, b) = if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        (r, g, b)
+    } else if hex.len() == 3 {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        (r, g, b)
+    } else {
+        return None;
+    };
+    Some((0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0)
+}
+
+fn parse_css_color_luminance(val: &str) -> Option<f32> {
+    let v = val
+        .trim()
+        .trim_end_matches("!important")
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(lum) = parse_hex_luminance(&v) {
+        return Some(lum);
+    }
+    if v == "white" {
+        return Some(1.0);
+    }
+    if v == "black" {
+        return Some(0.0);
+    }
+    if let Some(inner) = v.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<f32> = inner
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .collect();
+        if parts.len() == 3 {
+            return Some((0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]) / 255.0);
+        }
+    }
+    None
+}
+
+fn extract_style_prop<'a>(style: &'a str, prop: &str) -> Option<&'a str> {
+    for decl in style.split(';') {
+        if let Some((k, v)) = decl.split_once(':')
+            && k.trim().eq_ignore_ascii_case(prop)
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+/// Whether the mail ships its own dark design: a `prefers-color-scheme: dark` block, or rules on
+/// Outlook.com's dark-mode attributes (`[data-ogsb]`, `[data-ogsc]`), that set backgrounds.
+/// Returns (has such a design, uses Outlook's attributes).
+pub(crate) fn sender_dark(html: &str) -> (bool, bool) {
+    let lower = html.to_ascii_lowercase();
+    let block = |from: usize| -> &str {
+        let Some(open) = lower[from..].find('{') else { return "" };
+        let start = from + open + 1;
+        let mut depth = 1;
+        for (k, c) in lower[start..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &lower[start..start + k];
+                    }
+                }
+                _ => {}
+            }
+        }
+        &lower[start..]
+    };
+    let mut media = false;
+    let mut i = 0;
+    while let Some(at) = lower[i..].find("@media") {
+        let from = i + at;
+        let prelude_end = lower[from..].find('{').map_or(lower.len(), |e| from + e);
+        let prelude = lower[from..prelude_end].replace(' ', "");
+        if prelude.contains("prefers-color-scheme:dark") && block(from).contains("background") {
+            media = true;
+            break;
+        }
+        i = prelude_end.max(from + 6);
+    }
+    let ogs = lower.contains("[data-ogsb]") || lower.contains("[data-ogsc]");
+    let ogs_bg = ogs && lower.split("[data-ogsb]").skip(1).any(|rest| block(lower.len() - rest.len()).contains("background"));
+    (media || ogs_bg, ogs)
+}
+
+/// Classify an email's color behavior so dark mode renders dark-aware, dark-designed, and
+/// unstyled mail directly on the app's dark surface, while placing light-designed or
+/// dark-mode-hostile mail on a legible light-paper card.
+pub(crate) fn classify_appearance(html: &str) -> EmailAppearance {
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("prefers-color-scheme: dark")
+        || lower.contains("prefers-color-scheme:dark")
+        || (lower.contains("color-scheme") && lower.contains("dark"))
+    {
+        return EmailAppearance::DarkAware;
+    }
+
+    if let Some(body_pos) = lower.find("<body")
+        && let Some(end) = find_tag_end(html.as_bytes(), body_pos + 5)
+    {
+        let attrs = parse_attrs(&html[body_pos + 5..end]);
+        let style = attr_val(&attrs, "style").unwrap_or("");
+        let bg = attr_val(&attrs, "bgcolor")
+            .or_else(|| extract_style_prop(style, "background-color"))
+            .or_else(|| extract_style_prop(style, "background"));
+        if let Some(bg_val) = bg {
+            let token = bg_val.split_whitespace().next().unwrap_or(bg_val);
+            if let Some(lum) = parse_css_color_luminance(token) {
+                return if lum < 0.25 {
+                    EmailAppearance::DarkDesigned
+                } else {
+                    EmailAppearance::LightDesigned
+                };
+            }
+        }
+        if let Some(fg) = attr_val(&attrs, "text").or_else(|| extract_style_prop(style, "color"))
+            && let Some(lum) = parse_css_color_luminance(fg)
+        {
+            return if lum > 0.65 {
+                EmailAppearance::DarkDesigned
+            } else {
+                EmailAppearance::LightDesigned
+            };
+        }
+    }
+
+    if lower.contains("background-color:")
+        || lower.contains("background:")
+        || lower.contains("bgcolor=")
+        || lower.contains("<table")
+    {
+        if lower.contains("background:#0")
+            || lower.contains("background: #0")
+            || lower.contains("background:#1")
+            || lower.contains("background: #1")
+            || lower.contains("background-color:#0")
+            || lower.contains("background-color: #0")
+            || lower.contains("background-color:#1")
+            || lower.contains("background-color: #1")
+        {
+            return EmailAppearance::DarkDesigned;
+        }
+        if lower.contains("background") || lower.contains("bgcolor=") {
+            return EmailAppearance::LightDesigned;
+        }
+    }
+
+    EmailAppearance::Unstyled
+}
+
+/// Every background the mail paints is white, or within a hair of it (a light page tone: each
+/// channel 236 or more, the three within 14 of each other): it has no background of its own
+/// worth keeping, and sits on the host's page instead. A background image, a colour, or a value
+/// that can't be read keeps the mail's own.
+pub(crate) fn white_only(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut found = false;
+    let mut i = 0;
+    while i < lb.len() {
+        let rest = &lb[i..];
+        let Some(name) = ["background-color", "background", "bgcolor"].into_iter().find(|n| rest.starts_with(n.as_bytes())) else {
+            i += 1;
+            continue;
+        };
+        let joined = i > 0 && (lb[i - 1].is_ascii_alphanumeric() || lb[i - 1] == b'-' || lb[i - 1] == b'_');
+        let mut j = i + name.len();
+        i = j;
+        while j < lb.len() && lb[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let sep = if name == "bgcolor" { b'=' } else { b':' };
+        if joined || lb.get(j) != Some(&sep) {
+            continue;
+        }
+        let start = j + 1;
+        let mut end = start;
+        while end < lb.len() && !matches!(lb[end], b';' | b'}' | b'>' | b'<') && !(name == "bgcolor" && lb[end].is_ascii_whitespace() && end > start + 1) {
+            end += 1;
+        }
+        let value = lower[start..end].trim().trim_matches(['"', '\'']).trim().trim_end_matches("!important").trim();
+        if value.contains("url(") || value.contains("gradient(") {
+            return false;
+        }
+        if value.is_empty() || matches!(value, "none" | "transparent" | "inherit" | "initial" | "unset") {
+            continue;
+        }
+        let colour = if value.contains('(') { value.split_inclusive(')').next().unwrap_or(value) } else { value.split_whitespace().next().unwrap_or(value) };
+        match rgb_of(colour) {
+            Some([r, g, b]) if r.min(g).min(b) >= 236 && r.max(g).max(b) - r.min(g).min(b) <= 14 => found = true,
+            _ => return false,
+        }
+    }
+    found
+}
+
+/// A CSS colour's channels: `white`, `#rgb`, `#rrggbb`, `rgb()`, `rgba()` with full alpha, and
+/// `hsl()` / `hsla()` with full alpha, in comma or space syntax (percent channels too). Anything
+/// translucent or unreadable is None.
+fn rgb_of(colour: &str) -> Option<[u8; 3]> {
+    let c = colour.trim();
+    if c == "white" {
+        return Some([255; 3]);
+    }
+    if let Some(hex) = c.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
+        let hex: Vec<u8> = match hex.len() {
+            3 => hex.bytes().flat_map(|b| [b, b]).collect(),
+            6 => hex.bytes().collect(),
+            8 if hex.ends_with("ff") => hex.bytes().take(6).collect(),
+            _ => return None,
+        };
+        let hex = std::str::from_utf8(&hex).ok()?;
+        let v = |k: usize| u8::from_str_radix(&hex[k..k + 2], 16).ok();
+        return Some([v(0)?, v(2)?, v(4)?]);
+    }
+    let (name, inner) = c.split_once('(')?;
+    let inner = inner.strip_suffix(')')?;
+    // "r, g, b, a", "r g b / a" or "r g b".
+    let (body, alpha) = match inner.split_once('/') {
+        Some((b, a)) => (b, Some(a.trim())),
+        None => (inner, None),
+    };
+    let mut parts: Vec<&str> = body.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).collect();
+    let alpha = alpha.or_else(|| (parts.len() == 4).then(|| parts.pop()).flatten());
+    if let Some(a) = alpha {
+        let full = match a.strip_suffix('%') {
+            Some(p) => p.parse::<f32>().ok()? >= 100.0,
+            None => a.parse::<f32>().ok()? >= 1.0,
+        };
+        if !full {
+            return None;
+        }
+    }
+    if parts.len() != 3 {
+        return None;
+    }
+    let num = |s: &str, max: f32| -> Option<f32> {
+        match s.strip_suffix('%') {
+            Some(p) => Some(p.parse::<f32>().ok()? / 100.0 * max),
+            None => s.trim_end_matches("deg").parse::<f32>().ok(),
+        }
+    };
+    match name.trim() {
+        "rgb" | "rgba" => {
+            let v: Vec<u8> = parts.iter().filter_map(|p| num(p, 255.0)).map(|x| x.round().clamp(0.0, 255.0) as u8).collect();
+            (v.len() == 3).then(|| [v[0], v[1], v[2]])
+        }
+        "hsl" | "hsla" => {
+            let h = num(parts[0], 360.0)?.rem_euclid(360.0) / 360.0;
+            let s = parts[1].strip_suffix('%').and_then(|x| x.parse::<f32>().ok())? / 100.0;
+            let l = parts[2].strip_suffix('%').and_then(|x| x.parse::<f32>().ok())? / 100.0;
+            let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+            let p = 2.0 * l - q;
+            let ch = |t: f32| {
+                let t = t.rem_euclid(1.0);
+                let v = if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t } else if t < 0.5 { q } else if t < 2.0 / 3.0 { p + (q - p) * (2.0 / 3.0 - t) * 6.0 } else { p };
+                (v * 255.0).round().clamp(0.0, 255.0) as u8
+            };
+            Some([ch(h + 1.0 / 3.0), ch(h), ch(h - 1.0 / 3.0)])
+        }
+        _ => None,
+    }
+}
+
+/// `html` without its background colours (`white_only` mail): `background-color` and
+/// `background` declarations and `bgcolor` attributes.
+pub(crate) fn without_backgrounds(html: &str) -> String {
+    strip_props(html, &["background-color", "background"], &["bgcolor"])
+}
+
+/// Mail that colours or sets fonts on its text but paints no backgrounds (a reply that names its
+/// own grey, a notification in a brand blue): the only colours it brings are ink.
+pub(crate) fn ink_only(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    !(lower.contains("background") || lower.contains("bgcolor"))
+        && (lower.contains("color") || lower.contains("<font"))
+}
+
+/// `html` (preprocessed, starting with its DOCTYPE line) as unstyled mail: every author text
+/// colour, font family and size removed (`color`, `font-family`, `font-size` declarations inline
+/// and in style blocks; `color`, `text`, `link`, `face`, `size` attributes), so the base style
+/// applies, with `ink` and `link` set by a sheet.
+pub(crate) fn with_theme_ink(html: &str, ink: [u8; 4], link: [u8; 4]) -> String {
+    let hex = |c: [u8; 4]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+    let sheet = format!("<style>html{{color:{}}}a{{color:{}}}</style>\n", hex(ink), hex(link));
+    let stripped = strip_ink(html);
+    let split = stripped.find('\n').map_or(0, |n| n + 1);
+    let mut out = String::with_capacity(stripped.len() + sheet.len());
+    out.push_str(&stripped[..split]);
+    out.push_str(&sheet);
+    out.push_str(&stripped[split..]);
+    out
+}
+
+/// Removes `color`, `font-family` and `font-size` declarations and `color`, `text`, `link`,
+/// `vlink`, `alink`, `face`, `size` attributes.
+/// A declaration counts only where CSS puts one (after `{`, `;` or an attribute's opening
+/// quote), so prose that says "colour:" stays.
+fn strip_ink(html: &str) -> String {
+    strip_props(html, &["font-family", "font-size", "color"], &["color", "vlink", "alink", "link", "text", "face", "size"])
+}
+
+/// Removes the CSS declarations named in `props` and the HTML attributes named in `attrs`.
+fn strip_props(html: &str, props: &[&str], attrs: &[&str]) -> String {
+    let b = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    let mut copied = 0;
+    while i < b.len() {
+        let rest = &lb[i..];
+        let name = props.iter().chain(attrs).copied().find(|n| rest.starts_with(n.as_bytes()));
+        let Some(name) = name else {
+            i += 1;
+            continue;
+        };
+        let before = lb[..i].iter().rev().find(|c| !c.is_ascii_whitespace()).copied();
+        let joined = i > 0 && (lb[i - 1].is_ascii_alphanumeric() || lb[i - 1] == b'-' || lb[i - 1] == b'_');
+        let mut j = i + name.len();
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let next = b.get(j).copied();
+        // A CSS declaration: the property alone, after `{`, `;` or a quote, followed by `:`.
+        if props.contains(&name) && !joined && matches!(before, Some(b'{' | b';' | b'"' | b'\'')) && next == Some(b':') {
+            let mut end = j + 1;
+            while end < b.len() && !matches!(b[end], b';' | b'}' | b'"' | b'\'' | b'<') {
+                end += 1;
+            }
+            if end < b.len() && b[end] == b';' {
+                end += 1;
+            }
+            out.push_str(&html[copied..i]);
+            copied = end;
+            i = end;
+            continue;
+        }
+        // An HTML attribute: whitespace before, `=` after, inside a tag.
+        if attrs.contains(&name)
+            && !joined && i > 0 && lb[i - 1].is_ascii_whitespace() && next == Some(b'=') && inside_tag(lb, i) {
+            let mut end = j + 1;
+            while end < b.len() && b[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            match b.get(end) {
+                Some(&q @ (b'"' | b'\'')) => {
+                    end += 1;
+                    while end < b.len() && b[end] != q {
+                        end += 1;
+                    }
+                    end = (end + 1).min(b.len());
+                }
+                _ => {
+                    while end < b.len() && !b[end].is_ascii_whitespace() && b[end] != b'>' {
+                        end += 1;
+                    }
+                }
+            }
+            out.push_str(&html[copied..i]);
+            copied = end;
+            i = end;
+            continue;
+        }
+        i += name.len();
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
+/// Simple mail's blank lines as the reader's paragraph gap: each run of empty blocks (`<div><br>
+/// </div>`, `<p>&nbsp;</p>`, Outlook's `<p><o:p>&nbsp;</o:p></p>`) or of two or more line breaks
+/// becomes one block `gap_em` high, so a reply's paragraphs sit as far apart as the app's own
+/// text instead of a full empty line (or several) apart.
+pub(crate) fn collapse_gaps(html: &str, gap_em: f32) -> String {
+    let gap = format!("<div data-inbox-gap=\"1\" style=\"height:{gap_em:.2}em\"></div>");
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let (mut i, mut copied) = (0, 0);
+    while let Some(rel) = lower[i..].find('<') {
+        let at = i + rel;
+        if let Some(end) = empty_run(&lower, at) {
+            out.push_str(&html[copied..at]);
+            out.push_str(&gap);
+            copied = end;
+            i = end;
+            continue;
+        }
+        i = at + 1;
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
+/// Where a run of empty blocks or of two or more breaks starting at `at` ends.
+fn empty_run(lower: &str, at: usize) -> Option<usize> {
+    let skip = |mut k: usize| {
+        while lower[k..].starts_with(|c: char| c.is_ascii_whitespace()) {
+            k += 1;
+        }
+        k
+    };
+    if let Some(mut end) = empty_block(lower, at) {
+        while let Some(next) = empty_block(lower, skip(end)) {
+            end = next;
+        }
+        return Some(end);
+    }
+    let mut end = br(lower, at)?;
+    let mut count = 1;
+    while let Some(next) = br(lower, skip(end)) {
+        end = next;
+        count += 1;
+    }
+    (count >= 2).then_some(end)
+}
+
+fn br(lower: &str, at: usize) -> Option<usize> {
+    let rest = lower.get(at..)?;
+    if !rest.starts_with("<br") || !rest[3..].starts_with(|c: char| c == '>' || c == '/' || c.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(at + rest.find('>')? + 1)
+}
+
+/// A `div` or `p` holding nothing but breaks, spaces and inline wrappers; where it ends.
+fn empty_block(lower: &str, at: usize) -> Option<usize> {
+    let rest = lower.get(at..)?;
+    let tag = ["div", "p"].into_iter().find(|t| rest.starts_with(&format!("<{t}")) && rest[t.len() + 1..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace()))?;
+    let open_end = at + rest.find('>')? + 1;
+    let close_at = open_end + lower[open_end..].find(&format!("</{tag}"))?;
+    let inner = &lower[open_end..close_at];
+    // Only breaks and inline wrappers inside: no nested block, picture or table.
+    let mut k = 0;
+    while let Some(rel) = inner[k..].find('<') {
+        let t = &inner[k + rel + 1..];
+        let name: String = t.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric() || *c == ':').collect();
+        if !matches!(name.as_str(), "br" | "span" | "font" | "o:p" | "b" | "i" | "u") {
+            return None;
+        }
+        k += rel + 1;
+    }
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in inner.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    if !text.replace("&nbsp;", "").replace(['\u{a0}', '\u{200b}', '\u{200c}'], "").trim().is_empty() {
+        return None;
+    }
+    Some(close_at + lower[close_at..].find('>')? + 1)
+}
+
+/// Whether byte `i` sits inside a start tag (after a `<` with no `>` since).
+fn inside_tag(lb: &[u8], i: usize) -> bool {
+    lb[..i].iter().rev().find(|c| matches!(c, b'<' | b'>')).is_some_and(|c| *c == b'<')
+}
+
+fn strip_leading_xml_and_doctype(raw: &str) -> &str {
+    let mut s = raw.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let trimmed = s.trim_start();
+        if starts_ci(trimmed, "<?xml")
+            && let Some(end) = trimmed.find("?>")
+        {
+            s = &trimmed[end + 2..];
+            continue;
+        }
+        if starts_ci(trimmed, "<!doctype")
+            && let Some(end) = trimmed.find('>')
+        {
+            s = &trimmed[end + 1..];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+/// Strip remote url(...) and @import inside CSS text (used for standalone browser export).
+fn strip_remote_css_urls(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    let lower = css.to_ascii_lowercase();
+    while i < css.len() {
+        if lower[i..].starts_with("@import") {
+            if let Some(semi) = css[i..].find(';') {
+                i += semi + 1;
+                continue;
+            }
+            break;
+        }
+        if lower[i..].starts_with("url(")
+            && let Some(close) = css[i + 4..].find(')')
+        {
+            let inner = css[i + 4..i + 4 + close]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if is_remote_url(inner) {
+                out.push_str("none");
+                i += 4 + close + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = css[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn rebuild_safe_tag(
+    tag_name: &str,
+    attrs: &[(String, String)],
+    self_closing: bool,
+    strip_remote_styles: bool,
+) -> String {
+    let mut out = String::with_capacity(tag_name.len() + 32);
+    out.push('<');
+    out.push_str(tag_name);
+    for (k, v) in attrs {
+        if k.starts_with("on")
+            || k == "formaction"
+            || (tag_name == "form" && (k == "action" || k == "method"))
+        {
+            continue;
+        }
+        if k == "href" {
+            let trimmed = v.trim();
+            if starts_ci(trimmed, "javascript:")
+                || starts_ci(trimmed, "vbscript:")
+            {
+                continue;
+            }
+        }
+        if strip_remote_styles && k == "background" && is_remote_url(v) {
+            continue;
+        }
+        let val = if strip_remote_styles && k == "style" {
+            strip_remote_css_urls(v)
+        } else {
+            v.clone()
+        };
+        out.push(' ');
+        out.push_str(k);
+        out.push_str("=\"");
+        // The value is as written (references still encoded): escaping its `&` again turned
+        // `?a=1&amp;b=2` into `?a=1&amp;amp;b=2`. Only a quote could end the attribute early.
+        out.push_str(&val.replace('"', "&quot;"));
+        out.push('"');
+    }
+    if self_closing {
+        out.push_str(" />");
+    } else {
+        out.push('>');
+    }
+    out
+}
+
+/// A table set to `width: 0` is as wide as its content needs (CSS 2.1 §17.5.2: an automatic
+/// table's width is the larger of its specified width and its minimum content width; builders
+/// use it to shrink a table around a picture). Blitz takes the zero as the table's width (its
+/// grid container's size, blitz-dom `layout/table.rs`, `build_table_context`) and the content
+/// spills out, so it becomes `min-content`, which is the same width.
+fn zero_width_table(style: &str) -> String {
+    if !style.to_ascii_lowercase().contains("width") {
+        return style.to_owned();
+    }
+    style
+        .split(';')
+        .map(|decl| {
+            let Some((prop, value)) = decl.split_once(':') else { return decl.to_owned() };
+            let value_l = value.trim().to_ascii_lowercase();
+            let (bare, important) = match value_l.strip_suffix("!important") {
+                Some(b) => (b.trim().to_owned(), " !important"),
+                None => (value_l.clone(), ""),
+            };
+            if prop.trim().eq_ignore_ascii_case("width") && matches!(bare.as_str(), "0" | "0px" | "0pt" | "0%") {
+                format!("{}:min-content{important}", prop)
+            } else {
+                decl.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// A link or span with a fill and padding is a sender's button ("Track parcel" on the courier's
+/// colour). Blitz lays out an inline box's padding as nothing and paints its fill hugging the
+/// words, so it reads as a highlighted word; as an inline block it gets the padding around the
+/// label, as a browser paints it. Left alone when the sender set a display of their own.
+fn padded_button(style: &str) -> String {
+    let decls: Vec<(String, String)> = style
+        .split(';')
+        .filter_map(|d| d.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase().replace("!important", "").trim().to_owned()))
+        .collect();
+    if decls.iter().any(|(k, _)| k == "display") {
+        return style.to_owned();
+    }
+    let clear = |v: &str| v.is_empty() || v.starts_with("transparent") || v.starts_with("none") || v.starts_with("inherit") || v.starts_with("initial") || v.ends_with(",0)") || v.ends_with(", 0)");
+    let filled = decls.iter().any(|(k, v)| (k == "background" || k == "background-color") && !clear(v));
+    let padding = decls.iter().any(|(k, v)| k.starts_with("padding") && v.split_whitespace().any(|n| n.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%').parse::<f32>().is_ok_and(|n| n > 0.0)));
+    if !(filled && padding) {
+        return style.to_owned();
+    }
+    let sep = if style.trim_end().ends_with(';') || style.trim().is_empty() { "" } else { ";" };
+    format!("{style}{sep}display:inline-block")
+}
+
+/// `tag` (a whole start tag as written) with its double-quoted `style` attribute's value passed
+/// through `change`, the rest of the tag untouched; None when it has no such attribute or
+/// nothing changed. A quote written as a reference (`&quot;`, `&#x27;`, …) reads as `'` (CSS takes
+/// either kind), so the value's own `;` aren't mistaken for the ends of declarations.
+fn with_style(tag: &str, change: impl Fn(&str) -> String) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("style") {
+        let at = from + found;
+        from = at + 5;
+        // An attribute name on its own: after whitespace, followed by `=`.
+        if !lower[..at].ends_with(|c: char| c.is_ascii_whitespace()) {
+            continue;
+        }
+        let rest = lower[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else { continue };
+        let rest_t = rest.trim_start();
+        if !rest_t.starts_with('"') {
+            return None;
+        }
+        let start = tag.len() - rest_t.len() + 1;
+        let end = start + tag[start..].find('"')?;
+        let mut value = tag[start..end].to_owned();
+        for quote in ["&quot;", "&#34;", "&#x22;", "&#X22;", "&apos;", "&#39;", "&#x27;", "&#X27;"] {
+            value = value.replace(quote, "'");
+        }
+        let changed = change(&value);
+        if changed == value {
+            return None;
+        }
+        return Some(format!("{}{}{}", &tag[..start], changed.replace('"', "&quot;"), &tag[end..]));
+    }
+    None
+}
+
+/// Every `font-family` list in `css` (a stylesheet or a style attribute) that names no generic
+/// family ends with `sans-serif`. Blitz ends such a list with `serif`, a browser's initial
+/// family (blitz-dom `stylo_to_parley.rs`, `fallback_font_family`), so a sans design whose
+/// webfont is blocked, or that names fonts by their PostScript names (`HelveticaNeue-Medium`,
+/// which WebKit finds and Blitz doesn't), was set in Times. Mail apps fall back to sans.
+pub(crate) fn sans_fallback(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("font-family") {
+        return css.to_owned();
+    }
+    let mut out = String::with_capacity(css.len() + 64);
+    let mut at = 0;
+    while let Some(found) = lower[at..].find("font-family") {
+        let name_end = at + found + "font-family".len();
+        let after = lower[name_end..].trim_start();
+        // An @font-face rule's family is the name it defines, not a list.
+        let here = at + found;
+        let in_face = lower[..here].rfind('{').is_some_and(|open| {
+            lower[..here].rfind('}').is_none_or(|close| close < open) && lower[..open].trim_end().ends_with("@font-face")
+        });
+        if !after.starts_with(':') || in_face {
+            out.push_str(&css[at..name_end]);
+            at = name_end;
+            continue;
+        }
+        let value_start = name_end + (lower[name_end..].len() - after.len()) + 1;
+        // The value runs to the first `;`, `}` or `<` outside quotes.
+        let mut quote: Option<char> = None;
+        let mut value_end = css.len();
+        for (k, ch) in css[value_start..].char_indices() {
+            match (quote, ch) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '\'' | '"') => quote = Some(ch),
+                (None, ';' | '}' | '<') => {
+                    value_end = value_start + k;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let value = &css[value_start..value_end];
+        let (list, important) = match value.to_ascii_lowercase().rfind("!important") {
+            Some(i) => (&value[..i], &value[i..]),
+            None => (value, ""),
+        };
+        out.push_str(&css[at..value_start]);
+        if names_generic(list) {
+            out.push_str(value);
+        } else {
+            let trimmed = list.trim_end();
+            out.push_str(trimmed);
+            out.push_str(", sans-serif");
+            out.push_str(&list[trimmed.len()..]);
+            if !important.is_empty() && list[trimmed.len()..].is_empty() {
+                out.push(' ');
+            }
+            out.push_str(important);
+        }
+        at = value_end;
+    }
+    out.push_str(&css[at..]);
+    out
+}
+
+/// Whether a `font-family` value names a generic family (or isn't a list: a keyword, a
+/// variable, nothing).
+fn names_generic(list: &str) -> bool {
+    let l = list.trim().to_ascii_lowercase();
+    if l.is_empty() || l.contains("var(") || matches!(l.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer") {
+        return true;
+    }
+    l.split(',').map(|f| f.trim().trim_matches(['\'', '"']).trim()).any(|f| {
+        matches!(
+            f,
+            "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "emoji" | "math" | "fangsong" | "-apple-system" | "blinkmacsystemfont"
+        )
+    })
+}
+
+/// Preprocess MIME text/html mail before handing to Blitz.
+/// `raw` with every `data-inbox-` (any case) written as `data-sender-`.
+fn own_markers_renamed(raw: &str) -> std::borrow::Cow<'_, str> {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("data-inbox-") {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while let Some(at) = lower[i..].find("data-inbox-") {
+        out.push_str(&raw[i..i + at]);
+        out.push_str("data-sender-");
+        i += at + "data-inbox-".len();
+    }
+    out.push_str(&raw[i..]);
+    std::borrow::Cow::Owned(out)
+}
+
+pub(crate) fn preprocess_for_blitz(
+    raw: &str,
+    block_remote: &dyn Fn(&str) -> bool,
+    dark_chip: bool,
+) -> PreprocessedHtml {
+    // The reader's own markers (`data-inbox-…`: a blocked picture's stand-in, a rule) are only
+    // ever the reader's: a sender's are renamed before any are added, so none can pass for one
+    // (round 8: a forged stand-in kept hidden words read).
+    let renamed = own_markers_renamed(raw);
+    let s = strip_leading_xml_and_doctype(&renamed);
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 64);
+    // Line 1 is strictly DOCTYPE html so blitz-html always routes to html5ever, never xml5ever.
+    out.push_str("<!DOCTYPE html>\n");
+
+    let mut blocked_img_urls = Vec::new();
+    let mut tracker_urls = Vec::new();
+    let mut expected_text_chars = 0usize;
+    let mut expected_alt_count = 0usize;
+
+    let chip_style = if dark_chip {
+        "display:inline-block;box-sizing:border-box;max-width:100%;padding:4px 8px;margin:2px 0;border:1px solid rgba(127,127,127,0.30);border-radius:4px;background:none;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:1.4;text-align:left;vertical-align:middle;overflow-wrap:anywhere;color:#94a3b8;"
+    } else {
+        "display:inline-block;box-sizing:border-box;max-width:100%;padding:4px 8px;margin:2px 0;border:1px solid rgba(127,127,127,0.30);border-radius:4px;background:none;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:1.4;text-align:left;vertical-align:middle;overflow-wrap:anywhere;color:#64748b;"
+    };
+
+    let mut link_title: Option<String> = None;
+    let mut i = 0;
+    // Inside an `<svg>`: html5ever keeps an `<image>` there as SVG's own (dropped later), and an
+    // `img` written in its place would end the SVG early.
+    let mut svg_depth = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = s[i..].find('<') else {
+            let chunk = &s[i..];
+            expected_text_chars += chunk.chars().filter(|c| !c.is_whitespace()).count();
+            out.push_str(chunk);
+            break;
+        };
+        if rel_lt > 0 {
+            let chunk = &s[i..i + rel_lt];
+            expected_text_chars += chunk.chars().filter(|c| !c.is_whitespace()).count();
+            out.push_str(chunk);
+            i += rel_lt;
+        }
+
+        if s[i..].starts_with("<!--") {
+            if let Some(stop) = comment_end(s, i) {
+                out.push_str(&s[i..stop]);
+                i = stop;
+            } else {
+                out.push_str(&s[i..]);
+                break;
+            }
+            continue;
+        }
+
+        let Some(tag_end) = find_tag_end(bytes, i + 1) else {
+            out.push_str(&s[i..]);
+            break;
+        };
+        let tag_inner = &s[i + 1..tag_end];
+        let trimmed_inner = tag_inner.trim_start();
+        let is_close = trimmed_inner.starts_with('/');
+        let self_closing = !is_close && tag_inner.trim_end().ends_with('/');
+        let name_slice = if is_close {
+            &trimmed_inner[1..]
+        } else {
+            trimmed_inner
+        };
+        let name_len = name_slice
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b':' || *b == b'-' || *b == b'_')
+            .count();
+        let tag_name = name_slice[..name_len].to_ascii_lowercase();
+        if tag_name == "svg" && !self_closing {
+            svg_depth = if is_close { svg_depth.saturating_sub(1) } else { svg_depth + 1 };
+        }
+        // html5ever builds `<image>` as an `img` outside SVG: so does this pass.
+        let tag_name = if tag_name == "image" && svg_depth == 0 { "img".to_owned() } else { tag_name };
+        let attr_str = &name_slice[name_len..];
+
+        // Drop hostile active/embedded tags completely, and what's never shown with them
+        // (a noscript's or template's pictures, an SVG's embedded page), so their pictures are
+        // never promised (`sanitize` cleans the parsed tree after).
+        if !is_close && matches!(tag_name.as_str(), "script" | "iframe" | "object" | "noscript" | "template" | "foreignobject" | "video" | "audio") {
+            if self_closing {
+                i = tag_end + 1;
+            } else if let Some((_, close_end)) = find_closing_tag(s, tag_end + 1, &tag_name) {
+                i = close_end;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if is_close && matches!(tag_name.as_str(), "script" | "iframe" | "object" | "noscript" | "template" | "foreignobject" | "video" | "audio") {
+            i = tag_end + 1;
+            continue;
+        }
+        if matches!(tag_name.as_str(), "embed" | "base") {
+            i = tag_end + 1;
+            continue;
+        }
+        if !is_close && tag_name == "meta" {
+            let attrs = parse_attrs(attr_str);
+            if attr_val(&attrs, "http-equiv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"))
+            {
+                i = tag_end + 1;
+                continue;
+            }
+        }
+        if !is_close && matches!(tag_name.as_str(), "style" | "title") {
+            out.push_str(&s[i..=tag_end]);
+            i = tag_end + 1;
+            if !self_closing {
+                if let Some((close_start, close_end)) = find_closing_tag(s, i, &tag_name) {
+                    if tag_name == "style" {
+                        out.push_str(&sans_fallback(&s[i..close_start]));
+                        out.push_str(&s[close_start..close_end]);
+                    } else {
+                        out.push_str(&s[i..close_end]);
+                    }
+                    i = close_end;
+                } else {
+                    out.push_str(&s[i..]);
+                    break;
+                }
+            }
+            continue;
+        }
+        if tag_name == "form" {
+            if is_close {
+                out.push_str("</div>");
+            } else {
+                let attrs = parse_attrs(attr_str);
+                out.push_str(&rebuild_safe_tag("div", &attrs, false, false));
+            }
+            i = tag_end + 1;
+            continue;
+        }
+        // The title of the link a picture is in: a picture with no description of its own is
+        // described by it (`<a title="Open the order"><img></a>` was hidden as a logo while
+        // blocked, and so missing for sight and VoiceOver alike).
+        if tag_name == "a" {
+            link_title = if is_close { None } else { attr_val(&parse_attrs(attr_str), "title").map(|t| decode_basic_entities(t).trim().to_string()).filter(|t| !t.is_empty()) };
+        }
+        if !is_close && tag_name == "img" {
+            let attrs = parse_attrs(attr_str);
+            let src = attr_val(&attrs, "src").unwrap_or("");
+            let alt_raw = attr_val(&attrs, "alt").unwrap_or("");
+            let mut alt_clean = decode_basic_entities(alt_raw).trim().to_string();
+            // A template's unfilled description says nothing.
+            if matches!(alt_clean.as_str(), "undefined" | "null" | "None" | "[object Object]") {
+                alt_clean.clear();
+            }
+            if alt_clean.is_empty() && let Some(t) = &link_title {
+                alt_clean = t.clone();
+            }
+            if !alt_clean.is_empty() {
+                expected_alt_count += 1;
+            }
+            if is_remote_url(src) && block_remote(src.trim()) {
+                blocked_img_urls.push(src.trim().to_string());
+                let w = parse_px_dim(attr_val(&attrs, "width"));
+                let h = parse_px_dim(attr_val(&attrs, "height"));
+                // A picture 100 px or more long and at most 2 thin is a rule (a divider's line), not
+                // a pixel: it holds its place and Show brings it.
+                let rule = matches!((w, h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
+                let is_tiny_tracker = !rule && (w.is_some_and(|v| v <= 2) || h.is_some_and(|v| v <= 2));
+                // A pixel by its style too (`width:1px`), or a picture hidden outright.
+                let style = attr_val(&attrs, "style").unwrap_or("").to_ascii_lowercase().replace(' ', "");
+                let css_px = |name: &str| style.split(';').find_map(|d| d.strip_prefix(name)).and_then(|v| v.trim_end_matches("!important").trim_end_matches("px").parse::<f32>().ok());
+                if is_tiny_tracker || (!rule && (css_px("width:").is_some_and(|v| v <= 2.0) || css_px("height:").is_some_and(|v| v <= 2.0))) || style.contains("display:none") {
+                    tracker_urls.push(src.trim().to_string());
+                }
+                let is_small_icon = w.is_some_and(|v| v <= 36) || h.is_some_and(|v| v <= 36);
+                // A rule holds its line's height, as wide as it may be up to its own width, and
+                // paints nothing: as a sized box it imposed its width (Gmail's 600 x 1 "fix"
+                // picture held a phone layout at 600 and it was zoomed out).
+                if rule && let (Some(w), Some(h)) = (w, h) {
+                    let (bw, bh) = if w >= h { (format!("width:100%;max-width:{w}px"), format!("height:{h}px")) } else { ("width:auto".to_owned(), format!("height:{h}px;max-height:100%")) };
+                    out.push_str(&with_sender_hooks(&attrs, format!("<span data-inbox-blocked-img=\"1\" data-inbox-rule=\"1\" style=\"display:block;{bw};{bh};overflow:hidden\"></span>")));
+                    i = tag_end + 1;
+                    continue;
+                }
+                // The sender gave the picture's size: hold that space, so showing the images
+                // later moves nothing.
+                if let (Some(w), Some(h), false) = (w, h, is_tiny_tracker) {
+                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, h, &alt_clean)));
+                    i = tag_end + 1;
+                    continue;
+                }
+                // A picture as wide as the content (a hero, a product shot, a whole message made
+                // of pictures) with only its width given: its place is held as a short band, so
+                // mail that is mostly pictures keeps its shape instead of collapsing to its footer
+                // without turning into tall empty outlines. Smaller ones (logos, icons) without a
+                // height still fold away.
+                if let (Some(w), None, false) = (w, h, is_tiny_tracker)
+                    && w >= WIDE_PICTURE
+                {
+                    // Its height unknown, it waits small: a band's height.
+                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, BAND, &alt_clean)));
+                    i = tag_end + 1;
+                    continue;
+                }
+                if is_tiny_tracker || alt_clean.is_empty() || is_small_icon {
+                    out.push_str(HIDDEN_PICTURE);
+                } else {
+                    let chip = format!("<span data-inbox-blocked-img=\"1\" style=\"{chip_style}\">{}</span>", escape_html_text(&alt_clean));
+                    out.push_str(&with_sender_hooks(&attrs, chip));
+                }
+                i = tag_end + 1;
+                continue;
+            }
+        }
+        if tag_name == "font" {
+            if is_close {
+                out.push_str("</span>");
+            } else {
+                let attrs = parse_attrs(attr_str);
+                let mut css = String::new();
+                if let Some(c) = attr_val(&attrs, "color").map(str::trim).filter(|c| !c.is_empty()) {
+                    css.push_str(&format!("color:{c};"));
+                }
+                if let Some(f) = attr_val(&attrs, "face").map(str::trim).filter(|f| !f.is_empty()) {
+                    css.push_str(&format!("font-family:{f};"));
+                }
+                if let Some(sz) = attr_val(&attrs, "size").and_then(font_size_to_css) {
+                    css.push_str(&format!("font-size:{sz};"));
+                }
+                if let Some(existing) = attr_val(&attrs, "style") {
+                    css.push_str(existing);
+                }
+                for quote in ["&quot;", "&#34;", "&#x22;", "&#X22;", "&apos;", "&#39;", "&#x27;", "&#X27;"] {
+                    css = css.replace(quote, "'");
+                }
+                let css = sans_fallback(&css);
+                out.push_str("<span");
+                if !css.is_empty() {
+                    out.push_str(" style=\"");
+                    out.push_str(&escape_html_text(&css));
+                    out.push('"');
+                }
+                out.push('>');
+            }
+            i = tag_end + 1;
+            continue;
+        }
+
+        let padded = matches!(tag_name.as_str(), "a" | "span") && attr_str.to_ascii_lowercase().contains("padding");
+        if !is_close
+            && (tag_name == "table" || padded || attr_str.to_ascii_lowercase().contains("font-family"))
+            && let Some(tag) = with_style(&s[i..=tag_end], |style| {
+                let fixed = sans_fallback(style);
+                if tag_name == "table" {
+                    zero_width_table(&fixed)
+                } else if padded {
+                    padded_button(&fixed)
+                } else {
+                    fixed
+                }
+            })
+        {
+            out.push_str(&tag);
+            i = tag_end + 1;
+            continue;
+        }
+
+        out.push_str(&s[i..=tag_end]);
+        i = tag_end + 1;
+    }
+
+    PreprocessedHtml {
+        html: out,
+        blocked_img_urls,
+        tracker_urls,
+        expected_text_chars,
+        expected_alt_count,
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Produce a self-contained, sanitized HTML document safe to write to a temp file and open in an
+/// external browser ("Open in browser" escape hatch).
+///
+/// - Strips script, iframe, object, embed, base, meta refresh, external stylesheet links, form
+///   actions, inline event handlers, and javascript: URLs.
+/// - Blocks all remote content (replaces remote img tags with alt chips, strips remote CSS url()
+///   and @import, and injects a strict Content-Security-Policy meta header).
+/// - Embeds matching inline_parts (cid:) as data: URIs so inline attachments still display.
+pub fn export_sanitized_html(raw_html: &[u8], inline_parts: &[InlinePart]) -> String {
+    export_message(raw_html, inline_parts, &ExportOptions::default())
+}
+
+/// The message's own header, printed above its body in an export, so a printout says what it is.
+#[derive(Clone, Debug, Default)]
+pub struct ExportHeader {
+    pub subject: String,
+    pub from: String,
+    pub to: String,
+    pub cc: String,
+    pub date: String,
+}
+
+/// How `export_message` makes its page.
+#[derive(Clone, Debug, Default)]
+pub struct ExportOptions {
+    /// Printed above the body; nothing when None.
+    pub header: Option<ExportHeader>,
+    /// The person showed this message's remote pictures (Show, or a sender they trust): the page
+    /// loads them too. Otherwise they stay blocked, as in the app, and the header says so.
+    pub remote_images: bool,
+    /// The width (points) the reader laid the message out at: the sender's width rules are
+    /// decided for it, so the page and its printout show what the person read. None leaves them
+    /// to the browser.
+    pub width_pt: Option<f32>,
+}
+
+/// `export_sanitized_html` with the message's header at the top and the person's choice about
+/// remote pictures.
+pub fn export_message(raw_html: &[u8], inline_parts: &[InlinePart], options: &ExportOptions) -> String {
+    let remote = options.remote_images;
+    let text = String::from_utf8_lossy(raw_html);
+    let s = strip_leading_xml_and_doctype(&text);
+    let bytes = s.as_bytes();
+
+    let mut cids: HashMap<String, (&str, &[u8])> = HashMap::with_capacity(inline_parts.len());
+    for part in inline_parts {
+        let key = normalize_cid(&part.content_id);
+        if !key.is_empty() {
+            let mime = if part.mime.trim().is_empty() {
+                "application/octet-stream"
+            } else {
+                part.mime.trim()
+            };
+            cids.insert(key, (mime, part.bytes.as_slice()));
+        }
+    }
+
+    let csp_meta = if remote {
+        "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'\">\n"
+    } else {
+        "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'\">\n"
+    };
+    let header = options.header.as_ref().map(|h| export_header(h, !remote && has_remote_pictures(s))).unwrap_or_default();
+    // The reader's own type where the mail sets none (a browser's default is Times); the mail's
+    // own styles come after and win.
+    let csp_meta = format!("{csp_meta}<style>html{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.45}}</style>\n");
+    let csp_meta = csp_meta.as_str();
+    // With a header, the page's own head comes after it and the policy is put first instead.
+    let header_inserted = header.is_empty();
+    let mut out = String::with_capacity(s.len() + csp_meta.len() + header.len() + 128);
+    out.push_str("<!DOCTYPE html>\n");
+    let mut csp_inserted = false;
+
+    let mut i = 0;
+    // Inside an `<svg>`: html5ever keeps an `<image>` there as SVG's own (dropped later), and an
+    // `img` written in its place would end the SVG early.
+    let mut svg_depth = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = s[i..].find('<') else {
+            out.push_str(&s[i..]);
+            break;
+        };
+        if rel_lt > 0 {
+            out.push_str(&s[i..i + rel_lt]);
+            i += rel_lt;
+        }
+        if s[i..].starts_with("<!--") {
+            if let Some(stop) = comment_end(s, i) {
+                i = stop;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let Some(tag_end) = find_tag_end(bytes, i + 1) else {
+            out.push_str(&s[i..]);
+            break;
+        };
+        let tag_inner = &s[i + 1..tag_end];
+        let trimmed_inner = tag_inner.trim_start();
+        let is_close = trimmed_inner.starts_with('/');
+        let self_closing = !is_close && tag_inner.trim_end().ends_with('/');
+        let name_slice = if is_close {
+            &trimmed_inner[1..]
+        } else {
+            trimmed_inner
+        };
+        let name_len = name_slice
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b':' || *b == b'-' || *b == b'_')
+            .count();
+        let tag_name = name_slice[..name_len].to_ascii_lowercase();
+        if tag_name == "svg" && !self_closing {
+            svg_depth = if is_close { svg_depth.saturating_sub(1) } else { svg_depth + 1 };
+        }
+        // html5ever builds `<image>` as an `img` outside SVG: so does this pass.
+        let tag_name = if tag_name == "image" && svg_depth == 0 { "img".to_owned() } else { tag_name };
+        let attr_str = &name_slice[name_len..];
+
+        if !is_close && matches!(tag_name.as_str(), "script" | "iframe" | "object") {
+            if self_closing {
+                i = tag_end + 1;
+            } else if let Some((_, close_end)) = find_closing_tag(s, tag_end + 1, &tag_name) {
+                i = close_end;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if is_close && matches!(tag_name.as_str(), "script" | "iframe" | "object") {
+            i = tag_end + 1;
+            continue;
+        }
+        if matches!(tag_name.as_str(), "embed" | "base" | "link") {
+            i = tag_end + 1;
+            continue;
+        }
+        if !is_close && tag_name == "meta" {
+            let attrs = parse_attrs(attr_str);
+            if attr_val(&attrs, "http-equiv").is_some_and(|v| {
+                v.trim().eq_ignore_ascii_case("refresh")
+                    || v.trim().eq_ignore_ascii_case("content-security-policy")
+            }) {
+                i = tag_end + 1;
+                continue;
+            }
+        }
+        if !is_close && tag_name == "head" && !header_inserted {
+            out.push_str("<head>\n");
+            if !csp_inserted {
+                out.push_str(csp_meta);
+                csp_inserted = true;
+            }
+            i = tag_end + 1;
+            continue;
+        }
+        if !is_close && tag_name == "body" {
+            let attrs = parse_attrs(attr_str);
+            out.push_str(&rebuild_safe_tag("body", &attrs, false, !remote));
+            i = tag_end + 1;
+            continue;
+        }
+        if !is_close && tag_name == "style" {
+            out.push_str("<style>");
+            i = tag_end + 1;
+            if !self_closing {
+                if let Some((close_start, close_end)) = find_closing_tag(s, i, "style") {
+                    out.push_str(&if remote { s[i..close_start].to_owned() } else { strip_remote_css_urls(&s[i..close_start]) });
+                    out.push_str("</style>");
+                    i = close_end;
+                } else {
+                    out.push_str(&strip_remote_css_urls(&s[i..]));
+                    out.push_str("</style>");
+                    break;
+                }
+            }
+            continue;
+        }
+        if tag_name == "form" {
+            if is_close {
+                out.push_str("</div>");
+            } else {
+                let attrs = parse_attrs(attr_str);
+                out.push_str(&rebuild_safe_tag("div", &attrs, false, true));
+            }
+            i = tag_end + 1;
+            continue;
+        }
+        if !is_close && tag_name == "img" {
+            let mut attrs = parse_attrs(attr_str);
+            let src = attr_val(&attrs, "src").unwrap_or("").trim().to_string();
+            if starts_ci(&src, "cid:") {
+                let key = normalize_cid(&src);
+                if let Some((mime, data)) = cids.get(&key) {
+                    let data_uri = format!("data:{mime};base64,{}", base64_encode(data));
+                    if let Some((_, v)) = attrs.iter_mut().find(|(k, _)| k == "src") {
+                        *v = data_uri;
+                    }
+                    out.push_str(&rebuild_safe_tag("img", &attrs, true, true));
+                    i = tag_end + 1;
+                    continue;
+                }
+            }
+            // A tracking pixel (declared 2 px or less) never loads, even with pictures shown.
+            let tiny = parse_px_dim(attr_val(&attrs, "width")).is_some_and(|v| v <= 2) || parse_px_dim(attr_val(&attrs, "height")).is_some_and(|v| v <= 2);
+            if is_remote_url(&src) && (!remote || tiny || !crate::guard::fetch_allowed(&src)) {
+                let alt_clean = decode_basic_entities(attr_val(&attrs, "alt").unwrap_or(""))
+                    .trim()
+                    .to_string();
+                let w = parse_px_dim(attr_val(&attrs, "width"));
+                let h = parse_px_dim(attr_val(&attrs, "height"));
+                if alt_clean.is_empty()
+                    || w.is_some_and(|v| v <= 36)
+                    || h.is_some_and(|v| v <= 36)
+                {
+                    out.push_str("<span style=\"display:none;\"></span>");
+                } else {
+                    out.push_str("<span style=\"display:inline-block;padding:5px 9px;border:1px dashed #cbd5e1;border-radius:4px;background:#f8fafc;color:#334155;font-size:13px;\">");
+                    out.push_str(&escape_html_text(&alt_clean));
+                    out.push_str("</span>");
+                }
+                i = tag_end + 1;
+                continue;
+            }
+            out.push_str(&rebuild_safe_tag("img", &attrs, true, true));
+            i = tag_end + 1;
+            continue;
+        }
+
+        if is_close {
+            out.push_str(&s[i..=tag_end]);
+        } else if !tag_name.is_empty() {
+            let attrs = parse_attrs(attr_str);
+            out.push_str(&rebuild_safe_tag(&tag_name, &attrs, self_closing, !remote));
+        } else {
+            out.push_str(&s[i..=tag_end]);
+        }
+        i = tag_end + 1;
+    }
+
+    let rest = out.strip_prefix("<!DOCTYPE html>\n").unwrap_or(&out).to_owned();
+    // The header goes first, before anything the mail wrote: some mail has its reply's text
+    // before its own <body> (a quoted message's page pasted below it), and a header after
+    // that tag sat in the middle of the page. The policy goes in the first head either way.
+    let page = if header_inserted && csp_inserted {
+        format!("<!DOCTYPE html>\n{rest}")
+    } else {
+        format!("<!DOCTYPE html>\n<head>\n{csp_meta}</head>\n{header}{rest}")
+    };
+    // Parsed, cleaned and written out again from the tree, as the app cleans what it shows: the
+    // policy and the charset go first in its head (the mail's own meta tags are gone, a UTF-7
+    // charset with them).
+    let policy = csp_meta.split("<style>").next().unwrap_or(csp_meta);
+    crate::sanitize::harden(&page, policy, options.width_pt)
+}
+
+/// Whether the mail loads any picture from the network.
+fn has_remote_pictures(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("src=\"http") || lower.contains("src='http") || lower.contains("src=http") || lower.contains("url(http") || lower.contains("url('http") || lower.contains("url(\"http")
+}
+
+/// The printed header: subject, then From, To, Cc and Date in a quiet table, set apart from
+/// the mail by a rule; a line when remote pictures are blocked.
+fn export_header(h: &ExportHeader, blocked: bool) -> String {
+    let row = |name: &str, value: &str| {
+        if value.trim().is_empty() {
+            String::new()
+        } else {
+            format!("<tr><td style=\"color:#6e6e73;padding:1px 14px 1px 0;vertical-align:top;white-space:nowrap\">{name}</td><td style=\"padding:1px 0\">{}</td></tr>", escape_html_text(value))
+        }
+    };
+    let mut s = String::from("<div data-inbox-export-header=\"1\" style=\"all:initial;display:block;box-sizing:border-box;font:13px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#1d1d1f;background:#ffffff;padding:18px 24px 14px;margin:0 0 18px;border-bottom:1px solid #d2d2d7\">");
+    if !h.subject.trim().is_empty() {
+        s.push_str(&format!("<div style=\"font-size:19px;line-height:1.3;font-weight:600;margin:0 0 10px\">{}</div>", escape_html_text(&h.subject)));
+    }
+    s.push_str("<table style=\"border-collapse:collapse;font:inherit;color:inherit\">");
+    for (name, value) in [("From", &h.from), ("To", &h.to), ("Cc", &h.cc), ("Date", &h.date)] {
+        s.push_str(&row(name, value));
+    }
+    s.push_str("</table>");
+    if blocked {
+        s.push_str("<div style=\"color:#6e6e73;margin-top:10px\">Remote pictures are blocked, as they were in Inbox. Choose Show there to see them here.</div>");
+    }
+    s.push_str("</div>\n");
+    s
+}
+

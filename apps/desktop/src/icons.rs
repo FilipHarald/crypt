@@ -1,0 +1,121 @@
+//! The few glyphs the kit doesn't carry, drawn as rune-kit draws its own (`rune_kit::glyphs`):
+//! a 16 point box, one-point strokes, open shapes.
+
+use rune::Icon;
+
+pub static REPLY: Icon = Icon {
+    name: "inbox-reply",
+    view: 16.0,
+    body: r#"<path d="M6.5 4L2.5 8L6.5 12" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 8H9.5C11.7 8 13.5 9.8 13.5 12V12.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+pub static ARCHIVE: Icon = Icon {
+    name: "inbox-archive",
+    view: 16.0,
+    body: r#"<path d="M1.5 3H14.5V5.5H1.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M2.5 5.5V13H13.5V5.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M6 8.5H10" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+pub static TRASH: Icon = Icon {
+    name: "inbox-trash",
+    view: 16.0,
+    body: r#"<path d="M2 4H14M6 4V2.5H10V4M3.5 4L4.5 14H11.5L12.5 4" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static ENVELOPE: Icon = Icon {
+    name: "inbox-envelope",
+    view: 16.0,
+    body: r#"<path d="M1.5 3.5H14.5V12.5H1.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M1.5 4L8 9L14.5 4" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/>"#,
+};
+pub static PAPERCLIP: Icon = Icon {
+    name: "inbox-paperclip",
+    view: 16.0,
+    body: r#"<path d="M10.5 5L5.8 9.7C5.3 10.2 5.3 11 5.8 11.5C6.3 12 7.1 12 7.6 11.5L12.6 6.5C13.6 5.5 13.6 3.9 12.6 2.9C11.6 1.9 10 1.9 9 2.9L4 7.9C2.6 9.3 2.6 11.6 4 13C5.4 14.4 7.7 14.4 9.1 13L13 9.1" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static TRAY: Icon = Icon {
+    name: "inbox-tray",
+    view: 16.0,
+    body: r#"<path d="M1.5 9L3.5 3H12.5L14.5 9V13H1.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M1.5 9H5.5L6.5 10.5H9.5L10.5 9H14.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/>"#,
+};
+pub static BACK: Icon = Icon {
+    name: "inbox-back",
+    view: 16.0,
+    body: r#"<path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static SLIDERS: Icon = Icon {
+    name: "inbox-sliders",
+    view: 16.0,
+    body: r#"<path d="M2 5H14M2 11H14" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><circle cx="5.5" cy="5" r="1.75" fill="currentColor"/><circle cx="10.5" cy="11" r="1.75" fill="currentColor"/>"#,
+};
+pub static CALENDAR: Icon = Icon {
+    name: "inbox-calendar",
+    view: 16.0,
+    body: r#"<path d="M2 3.5H14V13.5H2Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M2 6.5H14M5 2V4.5M11 2V4.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+pub static CHEVRON_DOWN: Icon = Icon {
+    name: "inbox-chevron-down",
+    view: 16.0,
+    body: r#"<path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static ENVELOPE_OPEN: Icon = Icon {
+    name: "inbox-envelope-open",
+    view: 16.0,
+    body: r#"<path d="M1.5 6.5L8 2.5L14.5 6.5V13.5H1.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M1.5 6.5L8 10.5L14.5 6.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/>"#,
+};
+pub static CHEVRON_RIGHT: Icon = Icon {
+    name: "inbox-chevron-right",
+    view: 16.0,
+    body: r#"<path d="M6.5 4L10.5 8L6.5 12" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static CLOSE: Icon = Icon {
+    name: "inbox-close",
+    view: 16.0,
+    body: r#"<path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+pub static TAG: Icon = Icon {
+    name: "inbox-tag",
+    view: 16.0,
+    body: r#"<path d="M2.5 2.5H7.5L13.5 8.5L8.5 13.5L2.5 7.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><circle cx="5.25" cy="5.25" r="1" fill="currentColor"/>"#,
+};
+pub static RETRY: Icon = Icon {
+    name: "inbox-retry",
+    view: 16.0,
+    body: r#"<path d="M13 8.25A5 5 0 1 1 11.35 4.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M11.75 1.75V4.75H8.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static PLUS: Icon = Icon {
+    name: "inbox-plus",
+    view: 16.0,
+    body: r#"<path d="M8 3V13M3 8H13" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+pub static COMPOSE: Icon = Icon {
+    name: "inbox-compose",
+    view: 16.0,
+    body: r#"<path d="M7.5 2.75H4C3.3 2.75 2.75 3.3 2.75 4V12C2.75 12.7 3.3 13.25 4 13.25H12C12.7 13.25 13.25 12.7 13.25 12V8.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M11.6 2.4C12.1 1.9 12.9 1.9 13.4 2.4L13.6 2.6C14.1 3.1 14.1 3.9 13.6 4.4L8.4 9.6L6.25 10.1L6.75 7.95Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/>"#,
+};
+pub static SENT: Icon = Icon {
+    name: "inbox-sent",
+    view: 16.0,
+    body: r#"<path d="M14 2L7 9M14 2L9.5 14L7 9L2 6.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round" stroke-linecap="round"/>"#,
+};
+pub static CLOCK: Icon = Icon {
+    name: "inbox-clock",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M8 4.75V8L10.25 9.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static DRAFT: Icon = Icon {
+    name: "inbox-draft",
+    view: 16.0,
+    body: r#"<path d="M9.5 2.5H4.5C3.95 2.5 3.5 2.95 3.5 3.5V12.5C3.5 13.05 3.95 13.5 4.5 13.5H11.5C12.05 13.5 12.5 13.05 12.5 12.5V5.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M9.5 2.5V5.5H12.5M6 8.5H10M6 11H8.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static SPAM: Icon = Icon {
+    name: "inbox-spam",
+    view: 16.0,
+    body: r#"<path d="M5.5 2.25H10.5L13.75 5.5V10.5L10.5 13.75H5.5L2.25 10.5V5.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M8 5V8.5" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/><circle cx="8" cy="10.9" r="0.85" fill="currentColor"/>"#,
+};
+pub static MORE: Icon = Icon {
+    name: "inbox-more",
+    view: 16.0,
+    body: r#"<circle cx="3.5" cy="8" r="1.15" fill="currentColor"/><circle cx="8" cy="8" r="1.15" fill="currentColor"/><circle cx="12.5" cy="8" r="1.15" fill="currentColor"/>"#,
+};
+pub static MENU: Icon = Icon {
+    name: "inbox-menu",
+    view: 16.0,
+    body: r#"<path d="M2 5H14M2 11H14" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};

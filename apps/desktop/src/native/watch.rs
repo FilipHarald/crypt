@@ -1,0 +1,363 @@
+//! What the app says outside its window about the inbox: the Dock badge (the inboxes' unread
+//! count) and a notification for each conversation that gets new unread mail.
+//!
+//! What's new comes from the engine's arrivals feed (`NewMail { after, limit }`): messages that
+//! arrived after their account was first caught up, unread, in an inbox, never the person's own.
+//! The app keeps the feed's `last` and asks again from it whenever the directory moves on. The
+//! first ask after launch only learns where the feed is, so nothing that arrived while the app
+//! was closed notifies. Only accounts of the person's own notify (never the demo's), and only
+//! once new mail could notify: when the first of them has finished its first check for new mail
+//! (`Mail::ready_to_notify`). That is also when the system first asks to allow notifications,
+//! never at launch. At most `AT_ONCE` notifications post at a time, and anything beyond them
+//! becomes one summary. Mail bundled as promotions or notifications never notifies; "People"
+//! notifies only mail the bundles call People (the bundle is read from the newest page of All
+//! Inboxes, asked for beside the feed). Nothing posts while the window is in front. A
+//! notification per conversation (a newer message replaces the older), with Archive and Mark as
+//! Read where the account allows them; it leaves Notification Center once the conversation is
+//! read or gone from that page.
+
+use std::collections::HashMap;
+
+use inbox_api::{Answer, Arrival, Command, Fault, Key, Row, ViewQuery};
+use inbox_core::{MailScope, PresetId, Route};
+use rune::Tx;
+
+use super::prefs::Notify;
+use crate::app::App;
+use crate::host::Host;
+use crate::mail::{Event, Item};
+
+/// Conversations looked at for their bundles and for what's been read: the newest of All Inboxes.
+const PAGE: usize = 40;
+/// Arrivals asked for at a time; the feed's `last` skips any beyond them.
+const FEED: usize = 200;
+/// Notifications posted from one look; more become one summary.
+const AT_ONCE: usize = 3;
+/// The summary's notification.
+const SUMMARY: &str = "inbox:summary";
+
+#[derive(Default)]
+pub struct Watch {
+    /// The badge as last set.
+    badge: Option<Option<u32>>,
+    /// The directory revision and inbox unread count the last look was asked at.
+    asked_at: Option<(u64, usize)>,
+    /// The page and the feed in flight.
+    page_request: Option<u64>,
+    feed_request: Option<u64>,
+    /// What came back of each, until both have.
+    page: Option<HashMap<Key, (String, bool)>>,
+    feed: Option<(Vec<Arrival>, i64)>,
+    /// The feed's newest seq, once learnt (the first look only learns it).
+    last: Option<i64>,
+    /// Each conversation on the page last time: its bundle and whether it's unread.
+    seen: HashMap<Key, (String, bool)>,
+    /// Notifications posted and still shown, by conversation.
+    posted: HashMap<Key, String>,
+}
+
+/// Bundles that never notify.
+fn bulk(category: &str) -> bool {
+    matches!(category, "Promotions" | "Notifications" | "Updates" | "Newsletters" | "Social")
+}
+
+/// After any change: the badge, the first ask for notifications, and a look at what arrived
+/// when the directory moved on.
+pub(super) fn tend(s: &mut App) {
+    if s.native.headless {
+        return;
+    }
+    let badge = s.native.prefs.badge.then(|| u32::try_from(s.mail.directory().inbox.unread).unwrap_or(u32::MAX));
+    if s.native.watch.badge != Some(badge) {
+        #[cfg(target_os = "windows")]
+        if let Some(w) = s.native.window.as_ref() {
+            let n = badge.unwrap_or(0);
+            let desc = if n == 1 { "1 unread".to_owned() } else { format!("{n} unread") };
+            w.set_taskbar(rune::Taskbar::new().badge(n, desc));
+            s.native.watch.badge = Some(badge);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            inbox_platform::set_linux_badge(badge);
+            s.native.watch.badge = Some(badge);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            inbox_mac::set_badge(badge);
+            s.native.watch.badge = Some(badge);
+            if std::env::var_os("INBOX_METRICS").is_some() {
+                eprintln!("inbox: Dock badge {}", badge.filter(|n| *n > 0).map_or_else(|| "cleared".to_owned(), |n| n.to_string()));
+            }
+        }
+    }
+    // New mail could notify from here on (the frame's signal): ask then, and start watching.
+    if s.native.prefs.notify == Notify::Off || !s.mail.ready_to_notify() {
+        return;
+    }
+    if !s.native.prefs.asked {
+        s.native.prefs.asked = true;
+        s.save_mac();
+        #[cfg(target_os = "linux")]
+        inbox_platform::linux_notify_refresh();
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        inbox_mac::ask_permission();
+        if std::env::var_os("INBOX_METRICS").is_some() {
+            eprintln!("inbox: asked to allow notifications (the first account of the person's own has checked for new mail)");
+        }
+    }
+    // A new directory, or the unread count moving (mail read here or elsewhere).
+    let revision = (s.mail.directory().revision, s.mail.directory().inbox.unread);
+    let w = &s.native.watch;
+    if w.page_request.is_some() || w.feed_request.is_some() || w.asked_at == Some(revision) {
+        return;
+    }
+    let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, ..ViewQuery::new(PresetId::Column) };
+    // Before the feed is known, one item is enough to learn its `last`.
+    let feed = match s.native.watch.last {
+        Some(after) => Command::NewMail { after, limit: FEED },
+        None => Command::NewMail { after: 0, limit: 1 },
+    };
+    let page = s.submit_native(Command::View(query));
+    let arrivals = page.and_then(|_| s.submit_native(feed));
+    let w = &mut s.native.watch;
+    w.page_request = page;
+    w.feed_request = arrivals;
+    if page.is_some() && arrivals.is_some() {
+        w.asked_at = Some(revision);
+    }
+}
+
+/// The page or the feed came back; once both have, post for what's new and take back what's been
+/// read.
+pub(super) fn answer(s: &mut App, id: u64, result: Result<Answer, Fault>) {
+    let w = &mut s.native.watch;
+    if w.page_request == Some(id) {
+        w.page_request = None;
+        let mut page = HashMap::new();
+        if let Ok(Answer::View(v)) = result {
+            for row in &v.rows {
+                if let Row::Thread(t) = row {
+                    page.insert(t.key.clone(), (t.facts.category.clone(), t.facts.unread));
+                }
+            }
+        }
+        w.page = Some(page);
+    } else if w.feed_request == Some(id) {
+        w.feed_request = None;
+        // An engine without the feed (or a failed read) learns nothing: the next look asks again.
+        w.feed = match result {
+            Ok(Answer::Arrivals(a)) => Some((a.items, a.last)),
+            _ => None,
+        };
+        if w.feed.is_none() {
+            w.asked_at = None;
+        }
+    } else {
+        return;
+    }
+    if w.page_request.is_some() || w.feed_request.is_some() {
+        return;
+    }
+    let (Some(page), feed) = (w.page.take(), w.feed.take()) else { return };
+    look(s, page, feed);
+}
+
+/// A notification, in the shape the platform's poster takes it.
+#[cfg(target_os = "linux")]
+type Notice = inbox_platform::NotifyMessage;
+#[cfg(not(target_os = "linux"))]
+type Notice = rune_mac::notify::Notification;
+
+fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arrival>, i64)>) {
+    let dir = s.mail.directory();
+    let notify = s.native.prefs.notify;
+    #[cfg(target_os = "windows")]
+    let allowed = rune_mac::notify::available();
+    #[cfg(target_os = "linux")]
+    let allowed = inbox_platform::linux_notify_permission() != inbox_platform::NotifyPermission::Refused;
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let allowed = inbox_mac::permission() != inbox_mac::Permission::Refused;
+    #[cfg(target_os = "linux")]
+    let in_front = s.native.foreground == Some(true);
+    #[cfg(not(target_os = "linux"))]
+    let in_front = rune_mac::notify::app_focused();
+    let metrics = std::env::var_os("INBOX_METRICS").is_some();
+    let w = &mut s.native.watch;
+    // Read, archived or moved on: its notification goes.
+    let gone: Vec<Key> = w.posted.keys().filter(|k| !page.get(*k).is_some_and(|(_, unread)| *unread)).cloned().collect();
+    let ids: Vec<String> = gone.iter().filter_map(|k| w.posted.remove(k)).collect();
+    #[cfg(target_os = "linux")]
+    inbox_platform::linux_notify_remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+    #[cfg(not(target_os = "linux"))]
+    rune_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+    if metrics && !ids.is_empty() {
+        eprintln!("inbox: notifications taken back: {}", ids.join(", "));
+    }
+    let Some((arrivals, last)) = feed else {
+        w.seen = page;
+        return;
+    };
+    let primed = w.last.is_some();
+    w.last = Some(last);
+    if !primed {
+        if metrics {
+            eprintln!("inbox: watching new mail from arrival {last} (permission {:?})", inbox_mac::permission());
+        }
+        w.seen = page;
+        return;
+    }
+    // One per conversation, its newest arrival; the page's bundle where it has the conversation
+    // (the seen page for one that dropped off since).
+    let mut newest: HashMap<Key, Arrival> = HashMap::new();
+    for a in arrivals {
+        if newest.get(&a.key).is_none_or(|b| a.arrived_ms >= b.arrived_ms) {
+            newest.insert(a.key.clone(), a);
+        }
+    }
+    let mut posts = Vec::new();
+    for (key, a) in newest {
+        let own = dir.account(&key.account).is_some_and(|acc| acc.info.kind != "synthetic");
+        let category = page.get(&key).or_else(|| w.seen.get(&key)).map_or("", |(c, _)| c.as_str());
+        // Read here already (the page says so): nothing to tell.
+        let unread = page.get(&key).is_none_or(|(_, u)| *u);
+        let wanted = match notify {
+            Notify::All => !bulk(category),
+            Notify::People => category == "People",
+            Notify::Off => false,
+        };
+        if metrics && own && unread {
+            let why = if !wanted { "its kind doesn't notify" } else if !allowed { "notifications refused" } else if in_front { "the window is in front" } else { "notifies" };
+            eprintln!("inbox: new mail in {}:{} ({category}): {why}", key.account, key.id);
+        }
+        if !(own && unread && wanted && allowed && !in_front) {
+            continue;
+        }
+        let rights = dir.rights(&key.account);
+        let id = format!("inbox:{}:{}", key.account, key.id);
+        let sender = if a.from.trim().is_empty() { a.address.clone().unwrap_or_default() } else { a.from.clone() };
+        let subject = crate::words::subject(&a.subject);
+        // With two accounts or more, which one it came to, under the subject.
+        let own = dir.accounts.iter().filter(|x| x.info.kind != "synthetic").count();
+        let body = match dir.account(&key.account) {
+            Some(x) if own > 1 => format!("{subject}\n{}", x.info.name),
+            _ => subject,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut n = rune_mac::notify::Notification::new(id.clone(), sender).body(body).info("account", key.account.clone()).info("thread", key.id.clone());
+        #[cfg(target_os = "linux")]
+        let mut n = inbox_platform::NotifyMessage {
+            id: id.clone(),
+            title: sender,
+            body,
+            info: vec![("account".to_owned(), key.account.clone()), ("thread".to_owned(), key.id.clone())],
+            actions: Vec::new(),
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            if rights.archive {
+                n = n.action("archive", crate::words::title(crate::words::ARCHIVE, false));
+            }
+            if rights.read {
+                n = n.action("read", "Mark as Read");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if rights.archive {
+                n.actions.push(("archive".to_owned(), crate::words::title(crate::words::ARCHIVE, false)));
+            }
+            if rights.read {
+                n.actions.push(("read".to_owned(), "Mark as Read".to_owned()));
+            }
+        }
+        posts.push((key, a.arrived_ms, id, n));
+    }
+    // Newest first; past a few, one summary says how many more.
+    posts.sort_by_key(|(_, at, _, _)| std::cmp::Reverse(*at));
+    let more = posts.len().saturating_sub(AT_ONCE);
+    posts.truncate(AT_ONCE);
+    let mut out: Vec<(Option<Key>, String, Notice)> = posts.into_iter().map(|(k, _, id, n)| (Some(k), id, n)).collect();
+    if more > 0 {
+        let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
+        #[cfg(not(target_os = "linux"))]
+        out.push((None, SUMMARY.to_owned(), rune_mac::notify::Notification::new(SUMMARY, "Inbox").body(words)));
+        #[cfg(target_os = "linux")]
+        out.push((None, SUMMARY.to_owned(), inbox_platform::NotifyMessage { id: SUMMARY.to_owned(), title: "Inbox".to_owned(), body: words, ..Default::default() }));
+    }
+    for (key, id, n) in out {
+        #[cfg(not(target_os = "linux"))]
+        let posted = rune_mac::notify::post(&n);
+        #[cfg(target_os = "linux")]
+        let posted = inbox_platform::linux_notify_post(&n);
+        if metrics {
+            // Ids only: never a sender or subject in a log.
+            eprintln!("inbox: notification {id} {}", if posted { "posted" } else { "not posted (no notifications here)" });
+        }
+        // The summary stays until the person dismisses it; a conversation's goes once it's read.
+        if posted && let Some(key) = key {
+            w.posted.insert(key, id);
+        }
+    }
+    w.seen = page;
+}
+
+/// A click on one of the app's notifications: the conversation opens, or its button acts.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn clicked(s: &mut App, click: rune_mac::notify::Click, tx: &mut Tx) {
+    if click.id == SUMMARY {
+        s.native.show();
+        rune_mac::notify::bring_to_front();
+        s.send(Event::SetScope(MailScope::Inboxes), tx);
+        return;
+    }
+    let (Some(account), Some(thread)) = (click.get("account"), click.get("thread")) else { return };
+    let key = Key::new(account.to_owned(), thread.to_owned());
+    s.native.watch.posted.remove(&key);
+    match click.action() {
+        Some("archive") => s.send(Event::ArchiveItem(Item::Thread(key)), tx),
+        // Only while it's still unread: the toggle would otherwise mark it unread again.
+        Some("read") => {
+            if s.native.watch.seen.get(&key).is_none_or(|(_, unread)| *unread) {
+                s.send(Event::ToggleReadOf(key), tx);
+            }
+        }
+        // The conversation opens at its newest message, the one the notification was about.
+        _ => {
+            s.native.show();
+            rune_mac::notify::bring_to_front();
+            s.send(Event::ActivateNewest(key), tx);
+        }
+    }
+}
+
+/// A click on one of the app's notifications on Linux: the same as `clicked`, over D-Bus.
+#[cfg(target_os = "linux")]
+pub(super) fn clicked_linux(s: &mut App, click: inbox_platform::NotifyClick, tx: &mut Tx) {
+    if click.id == SUMMARY {
+        if let Some(h) = s.native.handle.as_ref() {
+            h.open();
+        }
+        s.send(Event::SetScope(MailScope::Inboxes), tx);
+        return;
+    }
+    let info = |name: &str| click.info.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
+    let (Some(account), Some(thread)) = (info("account"), info("thread")) else { return };
+    let key = Key::new(account.to_owned(), thread.to_owned());
+    s.native.watch.posted.remove(&key);
+    match click.action.as_deref() {
+        Some("archive") => s.send(Event::ArchiveItem(Item::Thread(key)), tx),
+        // Only while it's still unread: the toggle would otherwise mark it unread again.
+        Some("read") => {
+            if s.native.watch.seen.get(&key).is_none_or(|(_, unread)| *unread) {
+                s.send(Event::ToggleReadOf(key), tx);
+            }
+        }
+        // The conversation opens at its newest message, the one the notification was about.
+        _ => {
+            if let Some(h) = s.native.handle.as_ref() {
+                h.open();
+            }
+            s.send(Event::ActivateNewest(key), tx);
+        }
+    }
+}

@@ -1,0 +1,1147 @@
+//! Rune UI component for rendering an \`inbox_html::PreparedHtml\` inline inside a Rune scroll
+//! column alongside native headers and reply controls.
+//!
+//! Tall messages are split into fixed 512 pt vertical tiles mounted via \`El::virtual_rows\` and
+//! backed by a bounded LRU cache of \`rune::Pixels\` handles (at most \`MAX_CACHED_TILES\` = 6 live
+//! RGBA buffers per open message). Steady-state scrolling inside cached tiles performs zero
+//! Blitz rasterization.
+
+use inbox_html::{A11yNode, A11yRole, PreparedHtml, SurfaceMode};
+use rune::{
+    Color, Cursor, Drag, El, GrowthSpec, Key, KeyEvent, Phase, Pixels, PointerEvent, SurfaceFit,
+    Tx, col, el,
+};
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+thread_local! {
+    static CATCHING: Cell<u32> = const { Cell::new(0) };
+    static UNWINDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a panic on this thread now is one a message's view catches (the host's panic hook
+/// asks, once per panic, as for its own catches): false for a second panic while one unwinds.
+pub fn catching() -> bool {
+    if CATCHING.get() == 0 || UNWINDING.get() {
+        return false;
+    }
+    UNWINDING.set(true);
+    true
+}
+
+/// `f`, None if it panicked (counted as caught for the host's panic hook).
+fn caught<T>(place: &str, armed: bool, f: impl FnOnce() -> T) -> Option<T> {
+    CATCHING.set(CATCHING.get() + 1);
+    UNWINDING.set(false);
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if armed {
+            panic!("injected panic in a message view's {place} (INBOX_TEST_PANIC)");
+        }
+        f()
+    }));
+    UNWINDING.set(false);
+    CATCHING.set(CATCHING.get().saturating_sub(1));
+    if out.is_err() {
+        eprintln!("inbox: caught a panic in a message view's {place}");
+    }
+    out.ok()
+}
+
+/// Logical height of each vertical tile in points (512 pt = 1,024 px at 2x Retina, well under
+/// Rune's 8,192 px maximum Pixels texture dimension).
+pub const TILE_HEIGHT_PT: f32 = 512.0;
+
+/// Maximum number of live painted tile buffers kept in RAM per open HTML message.
+/// Sized to hold Rune's `El::virtual_rows` 5-viewport mount window (~9 tiles at 900 pt viewport)
+/// without LRU thrashing during 120 Hz scroll. Typical messages (<= 1,024 pt) hold 1-2 tiles
+/// (~2-10 MiB @ 2x Retina); a 10,000+ pt digest caps live tile RAM at ~60 MiB (12 x 5.0 MiB).
+pub const MAX_CACHED_TILES: usize = 12;
+/// How far below the window's top, and above it, a tile is still painted (points): a tall
+/// window's height below and half of it above, so a scroll finds its tiles painted.
+const OFF_SCREEN_BELOW: f32 = 1800.0;
+const OFF_SCREEN_ABOVE: f32 = 900.0;
+
+/// Events emitted by \`html_body_view\` to the host app. The component never opens URLs or
+
+/// The event for opening `url` from a message, or None: only https, http and mailto are ever
+/// opened (`inbox_html::link_opens`); javascript:, data:, file: and custom schemes do nothing.
+fn open_link(url: &str) -> Option<HtmlViewEvent> {
+    (inbox_html::link_opens(url) != inbox_html::LinkOpen::Never).then(|| HtmlViewEvent::OpenLink(url.to_owned()))
+}
+
+/// mutates global state on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HtmlViewEvent {
+    /// Pointer entered, moved onto, or left a link destination.
+    HoverLink(Option<String>),
+    /// User clicked a safe link destination (\`http://\`, \`https://\`, \`mailto:\`, \`tel:\`).
+    OpenLink(String),
+    /// User copied selected text (already written to \`Tx::copy\`; reported for toast/status).
+    CopiedText(String),
+}
+
+struct CachedTile {
+    pixels: Pixels,
+    bytes: usize,
+    last_used: u64,
+    dirty: bool,
+}
+
+struct TileState {
+    doc: PreparedHtml,
+    /// What assistive technology reads, for the layout as it is (taken on first use).
+    a11y: Option<Rc<Vec<A11yNode>>>,
+    tiles: HashMap<usize, CachedTile>,
+    tick: u64,
+    tile_paints: u64,
+    /// When it arrived, and when a tile of it was last drawn (`HtmlViewState::idle_since`).
+    born: rune::time::Instant,
+    drawn: Option<rune::time::Instant>,
+    /// Where the first tile's top is in the window, in points (the body's `on_layout`, after
+    /// scrolling): a tile far outside the window isn't painted.
+    window_y: Option<f32>,
+    /// The next width and scale to lay out at once the one on its way lands (a resize going on).
+    next: Option<(f32, f32)>,
+    /// What assistive technology reads, on its way from the worker after a relayout (until then
+    /// `a11y` is the old layout's).
+    a11y_rx: Option<std::sync::mpsc::Receiver<Vec<A11yNode>>>,
+}
+
+impl TileState {
+    fn new(mut doc: PreparedHtml) -> Self {
+        let mut tiles = HashMap::new();
+        // Every tile the worker painted with the document: the first screen needs no raster
+        // on the interface thread.
+        let first = doc.take_initial_tile();
+        let more = if first.is_some() { doc.take_more_tiles() } else { Vec::new() };
+        for (i, t) in first.into_iter().chain(more).enumerate() {
+            let bytes = t.rgba.len();
+            let pixels = Pixels::new();
+            pixels.set(t.width_px, t.height_px, t.rgba);
+            tiles.insert(i, CachedTile { pixels, bytes, last_used: 1, dirty: false });
+        }
+        let a11y = doc.take_accessible().map(Rc::new);
+        Self {
+            doc,
+            a11y,
+            tiles,
+            tick: 1,
+            tile_paints: 0,
+            born: rune::time::Instant::now(),
+            drawn: None,
+            window_y: None,
+            next: None,
+            a11y_rx: None,
+        }
+    }
+
+    fn tile_count(&self) -> usize {
+        (self.doc.height_pt() / TILE_HEIGHT_PT).ceil().max(1.0) as usize
+    }
+
+    fn tile_geometry(&self, idx: usize) -> (f32, f32) {
+        let y = idx as f32 * TILE_HEIGHT_PT;
+        let h = (self.doc.height_pt() - y).clamp(1.0, TILE_HEIGHT_PT);
+        (y, h)
+    }
+
+    fn pixels_for_tile(&mut self, idx: usize) -> Pixels {
+        // Built though far outside the window (a long conversation's other messages, mounted
+        // wherever they sit): what's painted shows, nothing new is painted, and it doesn't count
+        // as drawn, so its tiles can go (Html keeps a long conversation's tiles where the reader is).
+        let far = self.window_y.is_some_and(|top| {
+            let y = top + idx as f32 * TILE_HEIGHT_PT;
+            y > OFF_SCREEN_BELOW || y + TILE_HEIGHT_PT < -OFF_SCREEN_ABOVE
+        });
+        if !far {
+            self.drawn = Some(rune::time::Instant::now());
+        }
+        // A layout on its way: the old pictures show (cut at the column's edge) and nothing is
+        // painted, which would wait behind it and be at the old geometry. Released: nothing to
+        // paint from (it's prepared again before it's near).
+        if far || self.doc.relayout_pending() || self.doc.released() {
+            return self.tiles.get(&idx).map_or_else(Pixels::new, |t| t.pixels.clone());
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let needs_paint = match self.tiles.get_mut(&idx) {
+            Some(entry) => {
+                entry.last_used = now;
+                entry.dirty
+            }
+            None => true,
+        };
+        if !needs_paint
+            && let Some(entry) = self.tiles.get(&idx)
+        {
+            return entry.pixels.clone();
+        }
+
+        // Painted on the worker, never here: the tile's pixels are set from there when ready
+        // (Pixels::set wakes the window), and until then the old picture (a selection being
+        // redrawn) or nothing (a tile coming into the mount window, usually off screen) shows.
+        let (y_pt, h_pt) = self.tile_geometry(idx);
+        let scale = self.doc.scale();
+        let bytes = ((self.doc.width_pt() * scale).round() * (h_pt * scale).round() * 4.0) as usize;
+        self.tile_paints += 1;
+
+        if let Some(entry) = self.tiles.get_mut(&idx) {
+            let p = entry.pixels.clone();
+            self.doc.paint_tile_then(y_pt, h_pt, move |t| p.set(t.width_px, t.height_px, t.rgba));
+            entry.bytes = bytes;
+            entry.last_used = now;
+            entry.dirty = false;
+            entry.pixels.clone()
+        } else {
+            let p = Pixels::new();
+            let target = p.clone();
+            self.doc.paint_tile_then(y_pt, h_pt, move |t| target.set(t.width_px, t.height_px, t.rgba));
+            self.tiles.insert(
+                idx,
+                CachedTile {
+                    pixels: p.clone(),
+                    bytes,
+                    last_used: now,
+                    dirty: false,
+                },
+            );
+            self.evict_lru(idx);
+            p
+        }
+    }
+
+    fn evict_lru(&mut self, keep_idx: usize) {
+        while self.tiles.len() > MAX_CACHED_TILES {
+            let victim = self
+                .tiles
+                .iter()
+                .filter(|&(k, _)| *k != keep_idx)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(&k, _)| k);
+            if let Some(k) = victim {
+                self.tiles.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Drops the tiles now far outside the window (all but the first, what arriving at the
+    /// message's top shows): a message on screen keeps only the tiles near it.
+    fn drop_far(&mut self) {
+        let Some(top) = self.window_y else { return };
+        self.tiles.retain(|&i, _| {
+            let y = top + i as f32 * TILE_HEIGHT_PT;
+            i == 0 || (y <= OFF_SCREEN_BELOW && y + TILE_HEIGHT_PT >= -OFF_SCREEN_ABOVE)
+        });
+    }
+
+    fn mark_all_dirty(&mut self) {
+        for entry in self.tiles.values_mut() {
+            entry.dirty = true;
+        }
+    }
+
+    fn clear_tiles(&mut self) {
+        self.tiles.clear();
+    }
+
+    fn cached_bytes(&self) -> usize {
+        self.tiles.values().map(|t| t.bytes).sum()
+    }
+}
+
+/// Per-open-message state held by the host app in its Rune state struct.
+pub struct HtmlViewState {
+    inner: RefCell<TileState>,
+    hovered_link: Option<String>,
+    dragging_selection: bool,
+    drag_start: [f32; 2],
+    drag_moved: bool,
+    revision: u64,
+    /// The host's wake: with one, a new width lays out without the interface thread waiting
+    /// (`set_wake`).
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Find's query asked while a layout was on its way, and the matches last found.
+    find_after: Option<String>,
+    found: Vec<[f32; 4]>,
+    /// Put before each accessible piece's key ("<tag>a7"), so a host with several documents on
+    /// screen can tell from the keyboard focus which one a link is in.
+    key_tag: String,
+    /// A panic in this message's own work (painting a tile, laying out, hit testing, selecting,
+    /// a key): the view is done with and draws nothing more; the host takes it away (`failed`).
+    failed: Cell<bool>,
+    /// Debug builds: the place a test panic is armed at (`arm_test_panic`).
+    test_panic: Option<String>,
+}
+
+impl HtmlViewState {
+    /// Whether this view's own work panicked: the host should drop it and show the message
+    /// another way (its text, or that it couldn't be shown).
+    pub fn failed(&self) -> bool {
+        self.failed.get()
+    }
+
+    /// Debug builds: panic at `place` (paint, layout, pointer, drag, key) inside this view's
+    /// next guarded work, to prove the catch.
+    pub fn arm_test_panic(&mut self, place: &str) {
+        if cfg!(debug_assertions) {
+            self.test_panic = Some(place.to_owned());
+        }
+    }
+
+    /// `f` for this message, caught: a panic marks the view failed, wakes the host, and gives
+    /// None (nothing it did is used again: the host drops the view).
+    fn guard<T>(&self, place: &str, f: impl FnOnce() -> T) -> Option<T> {
+        if self.failed.get() {
+            return None;
+        }
+        let armed = cfg!(debug_assertions) && self.test_panic.as_deref() == Some(place);
+        let out = caught(place, armed, f);
+        if out.is_none() {
+            self.fail();
+        }
+        out
+    }
+
+    /// `guard` for work that changes the view.
+    fn guard_mut<T>(&mut self, place: &str, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.failed.get() {
+            return None;
+        }
+        let armed = cfg!(debug_assertions) && self.test_panic.as_deref() == Some(place);
+        let out = caught(place, armed, || f(self));
+        if out.is_none() {
+            self.fail();
+        }
+        out
+    }
+
+    fn fail(&self) {
+        self.failed.set(true);
+        if let Some(w) = &self.wake {
+            w();
+        }
+    }
+
+    /// Sets the tag before each accessible piece's key (see `key_tag`).
+    pub fn set_key_tag(&mut self, tag: impl Into<String>) {
+        self.key_tag = tag.into();
+    }
+
+    /// Wrap a prepared document ready to be displayed by \`html_body_view\`.
+    pub fn new(doc: PreparedHtml) -> Self {
+        Self {
+            inner: RefCell::new(TileState::new(doc)),
+            hovered_link: None,
+            dragging_selection: false,
+            drag_start: [0.0, 0.0],
+            drag_moved: false,
+            revision: 1,
+            wake: None,
+            find_after: None,
+            found: Vec::new(),
+            key_tag: String::new(),
+            failed: Cell::new(false),
+            test_panic: None,
+        }
+    }
+
+    /// The host's wake (it runs on another thread): with it, a resize lays the message out
+    /// again without the interface thread waiting, the old layout showing until the new one
+    /// lands; `poll` takes it.
+    pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
+    }
+
+    /// Takes what the worker finished since the last frame: a relayout (its tiles then paint
+    /// again, each keeping its old picture until the new one lands; another width asked for in
+    /// the meantime goes next) and what assistive technology reads. True when something changed.
+    pub fn poll(&mut self) -> bool {
+        if self.failed.get() {
+            return false;
+        }
+        let mut st = self.inner.borrow_mut();
+        let mut changed = false;
+        if st.doc.relayout_landed().is_some() {
+            st.mark_all_dirty();
+            let n = st.tile_count();
+            st.tiles.retain(|&i, _| i < n);
+            if let Some((w, s)) = st.next.take()
+                && ((st.doc.width_pt() - w).abs() > 1.0 || (st.doc.scale() - s).abs() > 0.01)
+                && let Some(wake) = self.wake.clone()
+            {
+                st.doc.relayout_then(w, s, move || wake());
+            }
+            if !st.doc.relayout_pending() {
+                if let Some(wake) = self.wake.clone() {
+                    st.a11y_rx = Some(st.doc.accessible_then(move || wake()));
+                }
+                if let Some(q) = self.find_after.take() {
+                    self.found = st.doc.find(&q);
+                }
+            }
+            changed = true;
+        }
+        if let Some(rx) = &st.a11y_rx
+            && let Ok(nodes) = rx.try_recv()
+        {
+            st.a11y = Some(Rc::new(nodes));
+            st.a11y_rx = None;
+            changed = true;
+        }
+        drop(st);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Replace the document (e.g., after the user allows remote images or toggles dark mode).
+    pub fn set_document(&mut self, doc: PreparedHtml) {
+        *self.inner.borrow_mut() = TileState::new(doc);
+        self.hovered_link = None;
+        self.dragging_selection = false;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// The width the message is laid out at, or is being laid out at when a new one is on its
+    /// way (the host places it by this; its tiles show the old layout, cut at the right, until
+    /// the new one lands).
+    pub fn width_pt(&self) -> f32 {
+        let st = self.inner.borrow();
+        st.next.or_else(|| st.doc.relayout_target()).map_or_else(|| st.doc.width_pt(), |(w, _)| w)
+    }
+
+    pub fn height_pt(&self) -> f32 {
+        self.inner.borrow().doc.height_pt()
+    }
+
+    pub fn surface_mode(&self) -> SurfaceMode {
+        self.inner.borrow().doc.surface_mode()
+    }
+
+    pub fn has_blocked_remote_content(&self) -> bool {
+        self.inner.borrow().doc.has_blocked_remote_content()
+    }
+
+    /// The sender's design width in points, or None for prose-like mail
+    /// (`PreparedHtml::design_width_pt`).
+    pub fn design_width_pt(&self) -> Option<f32> {
+        self.inner.borrow().doc.design_width_pt()
+    }
+
+    /// Whether the top of the message imitates the app's own lines (`PreparedHtml::chrome_lookalike`).
+    pub fn chrome_lookalike(&self) -> bool {
+        self.inner.borrow().doc.chrome_lookalike()
+    }
+
+    /// The width the sender's media queries were decided for (`PreparedHtml::media_width_pt`).
+    pub fn media_width_pt(&self) -> f32 {
+        self.inner.borrow().doc.media_width_pt()
+    }
+
+    /// Finds `query` and marks every match (`PreparedHtml::find`): the matches in reading
+    /// order, [x, y, width, height] in points from the message's top left. An empty query
+    /// clears the marks.
+    pub fn find(&mut self, query: &str) -> Vec<[f32; 4]> {
+        if self.failed.get() {
+            return Vec::new();
+        }
+        let mut st = self.inner.borrow_mut();
+        // A layout on its way: found again once it lands (the marks themselves are kept by the
+        // worker and follow the layout); until then the matches last found.
+        if st.doc.released() {
+            return Vec::new();
+        }
+        if st.doc.relayout_pending() {
+            self.find_after = Some(query.to_owned());
+            return self.found.clone();
+        }
+        let found = st.doc.find(query);
+        st.mark_all_dirty();
+        self.revision = self.revision.wrapping_add(1);
+        self.found = found.clone();
+        found
+    }
+
+    /// Makes match `index` the current one (painted strong and ringed), or none; returns where
+    /// it is now, in points, for the reader to bring into view.
+    pub fn set_current_match(&mut self, index: Option<usize>) -> Option<[f32; 4]> {
+        if self.failed.get() {
+            return None;
+        }
+        let mut st = self.inner.borrow_mut();
+        if st.doc.relayout_pending() || st.doc.released() {
+            return None;
+        }
+        let rect = st.doc.set_current_match(index);
+        st.mark_all_dirty();
+        self.revision = self.revision.wrapping_add(1);
+        rect
+    }
+
+    /// A fixed design with no card of its own left (`PreparedHtml::design_on_page`): line it up
+    /// with the message header rather than centring it.
+    pub fn design_on_page(&self) -> bool {
+        self.inner.borrow().doc.design_on_page()
+    }
+
+    /// Roughly what the prepared document keeps, tiles not counted
+    /// (`PreparedHtml::approx_bytes`).
+    pub fn approx_bytes(&self) -> usize {
+        self.inner.borrow().doc.approx_bytes()
+    }
+
+    /// What the document keeps once prepared, released or not (`PreparedHtml::prepared_bytes`).
+    pub fn prepared_bytes(&self) -> usize {
+        self.inner.borrow().doc.prepared_bytes()
+    }
+
+    /// How many blocked pictures someone would see (not tracking pixels, hidden pictures, fonts
+    /// or stylesheets): `Document::blocked_pictures`.
+    pub fn blocked_pictures(&self) -> usize {
+        self.inner.borrow().doc.blocked_pictures()
+    }
+
+    /// How far from the top (points) the message shows only its background
+    /// (`PreparedHtml::leading_blank_pt`): the reader trims that much blank space from the top of
+    /// prose-like mail.
+    pub fn leading_blank_pt(&self) -> f32 {
+        self.inner.borrow().doc.leading_blank_pt()
+    }
+
+    /// Whether the mail was scaled down to fit its width.
+    pub fn fitted(&self) -> bool {
+        self.inner.borrow().doc.fitted()
+    }
+
+    pub fn blocked_remote_url_count(&self) -> usize {
+        self.inner.borrow().doc.blocked_remote_urls().len()
+    }
+
+    /// What assistive technology reads of the message, for its layout now.
+    pub fn accessible(&self) -> Rc<Vec<A11yNode>> {
+        let mut st = self.inner.borrow_mut();
+        if let Some(rx) = &st.a11y_rx
+            && let Ok(nodes) = rx.try_recv()
+        {
+            st.a11y = Some(Rc::new(nodes));
+            st.a11y_rx = None;
+        }
+        if let Some(a) = &st.a11y {
+            return a.clone();
+        }
+        // On its way: nothing to read for a frame rather than a wait.
+        if st.a11y_rx.is_some() || st.doc.relayout_pending() || st.doc.released() {
+            return Rc::new(Vec::new());
+        }
+        let t0 = rune::time::Instant::now();
+        let a = Rc::new(st.doc.accessible());
+        timing("accessible", t0);
+        st.a11y = Some(a.clone());
+        a
+    }
+
+    pub fn hovered_link(&self) -> Option<&str> {
+        self.hovered_link.as_deref()
+    }
+
+    pub fn tile_count(&self) -> usize {
+        self.inner.borrow().tile_count()
+    }
+
+    pub fn cached_tile_count(&self) -> usize {
+        self.inner.borrow().tiles.len()
+    }
+
+    pub fn cached_tile_bytes(&self) -> usize {
+        self.inner.borrow().cached_bytes()
+    }
+
+    pub fn total_tile_paints(&self) -> u64 {
+        self.inner.borrow().tile_paints
+    }
+
+    /// Frees every painted tile; they paint again as they come into view. For a host whose
+    /// reader is hidden but keeps the document.
+    pub fn release_tiles(&mut self) {
+        let mut st = self.inner.borrow_mut();
+        if !st.tiles.is_empty() {
+            st.clear_tiles();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Frees the laid-out document, its tiles and its accessible pieces, keeping what showing it
+    /// again needs: its size and where it is in the window (`PreparedHtml::release`). The
+    /// host prepares the message again before it comes near; until then it holds its exact
+    /// space and paints nothing.
+    pub fn release(&mut self) {
+        let mut st = self.inner.borrow_mut();
+        if st.doc.released() {
+            return;
+        }
+        st.doc.release();
+        st.tiles.clear();
+        st.next = None;
+        st.a11y_rx = None;
+        // Nor what a screen reader would read: each piece is an element in the app's tree, and
+        // a long thread's husks kept 56,000 of them (about 250 MB). It's read again once the
+        // message is prepared again, near the window, where it's drawn.
+        st.a11y = None;
+        drop(st);
+        self.find_after = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Released with `release`.
+    pub fn released(&self) -> bool {
+        self.inner.borrow().doc.released()
+    }
+
+    /// Where the message's top is in the window and how tall it is, in points, as last laid out
+    /// (None before its first layout).
+    pub fn window_span(&self) -> Option<(f32, f32)> {
+        let st = self.inner.borrow();
+        st.window_y.map(|y| (y, st.doc.height_pt()))
+    }
+
+    /// Neither arrived nor drawn since `t`: off screen, as far as its tiles go.
+    pub fn idle_since(&self, t: rune::time::Instant) -> bool {
+        let st = self.inner.borrow();
+        st.born < t && st.drawn.is_none_or(|d| d < t)
+    }
+
+    /// Frees every painted tile but the first (what arriving at the message's top shows at once);
+    /// the rest paint again as they come into view. Returns the bytes freed.
+    pub fn keep_first_tile(&mut self) -> usize {
+        let mut st = self.inner.borrow_mut();
+        let before = st.cached_bytes();
+        st.tiles.retain(|&i, _| i == 0);
+        let freed = before - st.cached_bytes();
+        if freed > 0 {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        freed
+    }
+
+    /// Re-layout if the available reader column width or scale changed significantly.
+    pub fn sync_geometry(&mut self, width_pt: f32, scale: f32) -> bool {
+        let mut st = self.inner.borrow_mut();
+        // Released: laid out again when it's prepared again.
+        if st.doc.released() {
+            return false;
+        }
+        // With the host's wake, never waited for: the width last asked for (on its way, or next)
+        // is what a new one is compared with; one on its way is followed by the newest only.
+        if let Some(wake) = self.wake.clone() {
+            let wanted = st.next.or_else(|| st.doc.relayout_target()).unwrap_or((st.doc.width_pt(), st.doc.scale()));
+            if width_pt < 120.0 || ((wanted.0 - width_pt).abs() <= 1.0 && (wanted.1 - scale).abs() <= 0.01) {
+                return false;
+            }
+            if st.doc.relayout_pending() {
+                st.next = Some((width_pt, scale));
+            } else {
+                st.doc.relayout_then(width_pt, scale, move || wake());
+            }
+            return true;
+        }
+        let w_diff = (st.doc.width_pt() - width_pt).abs();
+        let s_diff = (st.doc.scale() - scale).abs();
+        if width_pt >= 120.0 && (w_diff > 1.0 || s_diff > 0.01) {
+            let t0 = rune::time::Instant::now();
+            st.doc.relayout(width_pt, scale);
+            timing("relayout", t0);
+            st.clear_tiles();
+            st.a11y = None;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_pointer_move(&mut self, x: f32, y: f32) -> Option<HtmlViewEvent> {
+        // A layout on its way: the link under the pointer is looked for once it lands.
+        if self.inner.borrow().doc.relayout_pending() || self.inner.borrow().doc.released() {
+            return None;
+        }
+        // From the links' rectangles the view holds (its accessible pieces, the ones a click
+        // opens through), never a wait on the worker: a long thread's pointer moved over one
+        // message while the worker prepared another (180 ms each), and every wheel step waited
+        // for it (43% of the interface thread's time, round 9). Without them yet (a layout's on
+        // the way), the link stays as it was; a host with no wake still asks the document.
+        let link = {
+            let st = self.inner.borrow();
+            match (&st.a11y, &st.a11y_rx) {
+                (Some(nodes), None) => link_at(nodes, x, y),
+                _ if self.wake.is_some() => return None,
+                _ => st.doc.hit_link(x, y),
+            }
+        };
+        if link != self.hovered_link {
+            self.hovered_link = link.clone();
+            return Some(HtmlViewEvent::HoverLink(link));
+        }
+        None
+    }
+
+    fn handle_hover_leave(&mut self) -> Option<HtmlViewEvent> {
+        if self.hovered_link.take().is_some() {
+            return Some(HtmlViewEvent::HoverLink(None));
+        }
+        None
+    }
+
+    /// `from_link`: the drag began on a link's accessibility piece, whose own press opens the
+    /// link on a click, so a click here opens nothing.
+    fn handle_drag(&mut self, d: &Drag, shift: bool, from_link: bool) -> Option<HtmlViewEvent> {
+        let mut st = self.inner.borrow_mut();
+        match d.phase {
+            // Shift-click carries the selection to the click, and a drag from there goes on.
+            Phase::Down if shift && d.clicks <= 1 && st.doc.has_selection() => {
+                self.drag_start = [d.x, d.y];
+                self.drag_moved = true;
+                self.dragging_selection = true;
+                if st.doc.extend_selection(d.x, d.y) {
+                    st.mark_all_dirty();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                None
+            }
+            Phase::Down => {
+                self.drag_start = [d.x, d.y];
+                self.drag_moved = false;
+                let had_sel = st.doc.clear_selection();
+                self.dragging_selection = st.doc.begin_selection_clicks(d.x, d.y, d.clicks) && d.clicks <= 1;
+                if d.clicks > 1 {
+                    st.mark_all_dirty();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                if had_sel {
+                    st.mark_all_dirty();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                None
+            }
+            Phase::Move => {
+                let dist = (d.x - self.drag_start[0]).hypot(d.y - self.drag_start[1]);
+                if dist > 3.0 {
+                    self.drag_moved = true;
+                }
+                if self.drag_moved && self.dragging_selection && st.doc.extend_selection(d.x, d.y) {
+                    st.mark_all_dirty();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                None
+            }
+            Phase::Up => {
+                self.dragging_selection = false;
+                if !self.drag_moved && !from_link {
+                    let link = st.doc.hit_link(d.x, d.y);
+                    if let Some(url) = link {
+                        return open_link(&url);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Whether the key was the message's (so it goes no further), and what to tell the host.
+    fn handle_key(&mut self, key: &KeyEvent, tx: &mut Tx) -> (bool, Option<HtmlViewEvent>) {
+        if key.is_command('c')
+            && let Some(text) = self.inner.borrow().doc.selected_text()
+        {
+            tx.copy(text.clone());
+            return (true, Some(HtmlViewEvent::CopiedText(text)));
+        }
+        // ⌘A takes the whole message while the keys are in it, and nothing else does.
+        if key.is_command('a') {
+            let mut st = self.inner.borrow_mut();
+            if st.doc.select_all() {
+                st.mark_all_dirty();
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return (true, None);
+        }
+        if matches!(key.key, Key::Escape) {
+            let mut st = self.inner.borrow_mut();
+            if st.doc.clear_selection() {
+                st.mark_all_dirty();
+                self.revision = self.revision.wrapping_add(1);
+                return (true, None);
+            }
+        }
+        (false, None)
+    }
+}
+
+/// Reads the message's view state out of the host's state; `None` once it's gone (the message
+/// closed or re-prepared under another key), and the body then draws and does nothing.
+pub type ViewRef<S> = Rc<dyn Fn(&S) -> Option<&HtmlViewState>>;
+/// Mutable twin of [`ViewRef`].
+pub type ViewMut<S> = Rc<dyn Fn(&mut S) -> Option<&mut HtmlViewState>>;
+
+/// How a message prepared for light paper (`SurfaceMode::LightPaperCard`) is framed. The host
+/// chooses: a rounded card with a hairline ([`Paper::card`], the demo's), or a square band of
+/// its own page tone reaching past the text column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paper {
+    /// The paper behind the message (also its padding).
+    pub fill: Color,
+    /// Padding left and right of the message, in points; the element is this much wider on
+    /// each side than the width the message was laid out at.
+    pub pad_x: f32,
+    /// Padding above and below, in points.
+    pub pad_y: f32,
+    pub radius: f32,
+    pub border: Option<Color>,
+    /// How much of `under` shows through the message (0 = none): a uniform dim, so bright
+    /// light-designed mail sits quieter on a dark page.
+    pub dim: f32,
+    /// What shows through when `dim` is above 0 (the host's dark page).
+    pub under: Color,
+}
+
+impl Paper {
+    /// The demo's rounded white card with a hairline, 12 pt in from its edge.
+    pub fn card(dark: bool) -> Self {
+        Self { fill: Color::WHITE, pad_x: 12.0, pad_y: 12.0, radius: 10.0, border: dark.then(|| Color::WHITE.alpha(0.14)), dim: 0.0, under: Color::WHITE }
+    }
+}
+
+thread_local! {
+    static TOUCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Says whether a finger is what points here (`Cx::touch_controls`). Then nothing in a message
+/// drags, because a finger on an element that drags moves that and not the page; a tap still
+/// opens a link.
+pub fn set_touch(on: bool) {
+    TOUCH.set(on);
+}
+
+/// What [`set_touch`] last said.
+pub fn touch() -> bool {
+    TOUCH.get()
+}
+
+/// `El::on_drag`, for a pointer that isn't a finger.
+trait PointerDrag {
+    fn pointer_drag<S: 'static>(self, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self;
+}
+
+impl PointerDrag for El {
+    fn pointer_drag<S: 'static>(self, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self {
+        if touch() { self } else { self.on_drag(f) }
+    }
+}
+
+/// Build the Rune element showing \`HtmlViewState\` inside a parent \`.scroll(...)\` column.
+///
+/// - \`key\`: unique Rune element key for this message body (e.g. \`"html-body"\` or \`message_id\`).
+/// - \`scale\`: \`cx.env().scale\` from the current Rune view context.
+/// - \`paper\`: how to frame a message prepared for light paper; \`None\` draws it unframed.
+/// - \`access_ref\` / \`access_mut\`: accessors into the host app state \`S\` (closures, so one
+///   host can show several messages, each reading its own state).
+/// - \`on_event\`: callback invoked on link hover, link click, or copy.
+pub fn html_body_view<S: 'static>(
+    key: impl Into<String>,
+    state: &HtmlViewState,
+    scale: f32,
+    paper: Option<Paper>,
+    access_ref: ViewRef<S>,
+    access_mut: ViewMut<S>,
+    on_event: fn(&mut S, HtmlViewEvent, &mut Tx),
+) -> El {
+    let key_str = key.into();
+    let tile_count = state.tile_count();
+    let width_pt = state.width_pt();
+    let surface_mode = state.surface_mode();
+    let cursor = if state.hovered_link.is_some() {
+        Cursor::Pointer
+    } else {
+        Cursor::Text
+    };
+    let paper = paper.filter(|_| surface_mode == SurfaceMode::LightPaperCard);
+    let (pad_x, pad_y) = paper.map_or((0.0, 0.0), |p| (p.pad_x, p.pad_y));
+
+    let tiles_col = col()
+        .key(format!("{key_str}-tiles"))
+        .role("none")
+        .w_full()
+        .min_w(0.0)
+        // Tiles wider than the column (a layout at the old width while the new one is on its
+        // way) keep their left edge and are cut at the right.
+        .items_start()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            tile_count,
+            TILE_HEIGHT_PT,
+            move |_s: &S, idx: usize| Cow::Owned(format!("t{idx}")),
+            move |s: &S, idx: usize| {
+                let Some(st_view) = access_ref(s) else {
+                    return el().w(width_pt).h(TILE_HEIGHT_PT);
+                };
+                // Painting the sender's page is this message's own work: a panic there costs
+                // only this view (`guard`).
+                let painted = st_view.guard("paint", || {
+                    let mut inner = st_view.inner.borrow_mut();
+                    let (_y, h_pt) = inner.tile_geometry(idx);
+                    let w_pt = inner.doc.width_pt();
+                    (h_pt, w_pt, inner.pixels_for_tile(idx))
+                });
+                let Some((h_pt, w_pt, pixels)) = painted else {
+                    return el().w(width_pt).h(TILE_HEIGHT_PT);
+                };
+                // The picture of the text; what it says is published by the layer over it.
+                el().w(w_pt)
+                    .h(h_pt)
+                    .pixels_fit(&pixels, SurfaceFit::Fill)
+                    .a11y_hidden()
+            },
+        );
+
+    // Dimmed: the tiles show through to `under`, and the padding is the paper already mixed.
+    let tiles_col = match paper {
+        Some(p) if p.dim > 0.0 => col().w_full().fill(p.under).child(tiles_col.layer_opacity(1.0 - p.dim.clamp(0.0, 1.0))),
+        _ => tiles_col,
+    };
+    // Rune can't take the document's own accessibility tree as a subtree, so its text, links,
+    // headings and pictures are published by invisible labelled elements laid over the tiles
+    // at the rectangles they occupy, in reading order.
+    let nodes = state.accessible();
+    // Keyed for the layout's sake only: no role, so it adds no nameless group to the tree.
+    let layer = col()
+        .key("a11y")
+        .role("none")
+        .absolute(pad_x, pad_y)
+        .w(width_pt)
+        .h(state.height_pt())
+        .children(nodes.iter().enumerate().filter(|(_, n)| n.parent.is_none()).map(|(i, _)| a11y_tree::<S>(&state.key_tag, &nodes, i, on_event, access_mut.clone())));
+    let (m_ref, m_mut, m_drag, m_key) = (access_mut.clone(), access_mut.clone(), access_mut.clone(), access_mut.clone());
+    // As wide as the message was laid out, or narrower when the column is (a window being
+    // resized): then it lays out again at its new width, and until that lands what doesn't fit
+    // is cut at its edge rather than running past the pane.
+    let mut body = col()
+        .key(key_str)
+        .w_full()
+        // Never wider than the column for its tiles' sake (the old layout's, while a new one is
+        // on its way): what doesn't fit is cut at the right.
+        .min_w(0.0)
+        .max_w(width_pt + pad_x * 2.0)
+        .clip_rounded(paper.map_or(0.0, |p| p.radius))
+        .focusable(true)
+        .no_focus_ring()
+        // What the group is called when the keys or a screen reader reach it: never its key.
+        .label("Message text")
+        .cursor(cursor)
+        .child(tiles_col)
+        .child(layer)
+        .on_layout(move |s: &mut S, [_x, y, w, _h]| {
+            let content_w = (w - pad_x * 2.0).max(120.0);
+            if let Some(v) = access_mut(s) {
+                // Laying the sender's page out at a new width: this message's own work.
+                v.guard_mut("layout", |v| {
+                    let mut st = v.inner.borrow_mut();
+                    st.window_y = Some(y + pad_y);
+                    st.drop_far();
+                    drop(st);
+                    v.sync_geometry(content_w, scale);
+                });
+            }
+        })
+        .on_pointer_move_local(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {
+            let ev = m_ref(s).and_then(|v| v.guard_mut("pointer", |v| v.handle_pointer_move(p.x - pad_x, p.y - pad_y)).flatten());
+            if let Some(ev) = ev {
+                on_event(s, ev, tx);
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+            if !inside
+                && let Some(ev) = m_mut(s).and_then(|v| v.guard_mut("pointer", HtmlViewState::handle_hover_leave).flatten())
+            {
+                on_event(s, ev, tx);
+            }
+        })
+        .pointer_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            let mut local = *d;
+            local.x -= pad_x;
+            local.y -= pad_y;
+            let shift = tx.mods().shift;
+            if let Some(ev) = m_drag(s).and_then(|v| v.guard_mut("drag", |v| v.handle_drag(&local, shift, false)).flatten()) {
+                on_event(s, ev, tx);
+            }
+        })
+        .on_key(move |s: &mut S, k: &KeyEvent, tx: &mut Tx| {
+            let Some((used, ev)) = m_key(s).and_then(|v| v.guard_mut("key", |v| v.handle_key(k, tx))) else { return false };
+            if let Some(ev) = ev {
+                on_event(s, ev, tx);
+            }
+            used
+        });
+
+    if let Some(p) = paper {
+        body = body.px(pad_x).py(pad_y).fill(mix(p.fill, p.under, p.dim.clamp(0.0, 1.0)));
+        if p.radius > 0.0 {
+            body = body.radius(p.radius);
+        }
+        if let Some(b) = p.border {
+            body = body.border(1.0, b);
+        }
+    }
+
+    body
+}
+
+/// A piece with what's inside it (a data table's rows, a row's cells, a cell's words), each
+/// placed relative to the one it's in.
+fn a11y_tree<S: 'static>(tag: &str, nodes: &[A11yNode], i: usize, on_event: fn(&mut S, HtmlViewEvent, &mut Tx), access: ViewMut<S>) -> El {
+    let n = &nodes[i];
+    let origin = n.parent.and_then(|p| nodes.get(p)).map_or([0.0, 0.0], |p| [p.rect[0], p.rect[1]]);
+    let e = a11y_node::<S>(tag, i, n, origin, on_event, access.clone());
+    let inside: Vec<usize> = (i + 1..nodes.len()).filter(|&k| nodes[k].parent == Some(i)).collect();
+    if inside.is_empty() {
+        return e;
+    }
+    e.children(inside.into_iter().map(|k| a11y_tree::<S>(tag, nodes, k, on_event, access.clone())))
+}
+
+/// Whether `url` is on the reader's own stand-in host (inbox.invalid, where "Show all N lines"
+/// lives): in any scheme, case, with hidden characters or spaces around it, a user name, a port,
+/// a trailing dot, or no slash after the host. Never opened, named or spoken as an address,
+/// whoever wrote it (a sender can write one too).
+pub fn reader_own(url: &str) -> bool {
+    let clean: String = url.chars().filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{00ad}') && !c.is_whitespace() && !c.is_control()).collect::<String>().to_ascii_lowercase();
+    let Some((_, rest)) = clean.split_once(':') else { return false };
+    let rest = rest.trim_start_matches(['/', '\\']);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+    // And as the opener's own parser reads it (percent-encoded dots, an ideographic full stop,
+    // full-width letters all come out as inbox.invalid).
+    host == "inbox.invalid" || inbox_html::check_link("", url).is_some_and(|c| c.domain.trim_end_matches('.').eq_ignore_ascii_case("inbox.invalid"))
+}
+
+/// One piece of the message for assistive technology: draws nothing. Text is static text
+/// (Rune's `text` role, which AccessKit gives macOS as `AXStaticText`); a link takes the keys
+/// (Tab reaches the message's links in reading order, with a focus ring at the link) and opens
+/// on Return, Space or VoiceOver's press, through the host like a click.
+fn a11y_node<S: 'static>(tag: &str, i: usize, n: &A11yNode, origin: [f32; 2], on_event: fn(&mut S, HtmlViewEvent, &mut Tx), access: ViewMut<S>) -> El {
+    let [x, y, w, h] = n.rect;
+    // Placed in the one it's in (`x`, `y` stay the document's, for a drag from a link); keyed
+    // with the message's tag, so two messages' pieces never share a key.
+    let [px, py] = origin;
+    let e = el().key(format!("{tag}a{i}")).absolute(x - px, y - py).w(w.max(1.0)).h(h.max(1.0)).label(n.text.clone());
+    match n.role {
+        A11yRole::Text => e.role("text"),
+        A11yRole::Heading(l) => e.role("heading").level(u32::from(l)),
+        A11yRole::Link => match n.url.clone().filter(|u| u.contains(':')) {
+            // The reader's own control in a message ("Show all 40 lines", at an address that can't
+            // resolve): a button, its address never published, spoken or copied.
+            // Its press and Return go to the app as the address (which takes it as its own), and
+            // a drag from it selects, as from any link.
+            Some(url) if reader_own(&url) => {
+                let (open, enter) = (url.clone(), url.clone());
+                let own = |u: &str| Some(HtmlViewEvent::OpenLink(u.to_owned()));
+                e.role("button")
+                    .focusable(true)
+                    .radius(3.0)
+                    .cursor(Cursor::Pointer)
+                    .pointer_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                        let mut local = *d;
+                        local.x += x;
+                        local.y += y;
+                        let shift = tx.mods().shift;
+                        if let Some(ev) = access(s).and_then(|v| v.guard_mut("drag", |v| v.handle_drag(&local, shift, true)).flatten()) {
+                            on_event(s, ev, tx);
+                        }
+                    })
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        if let Some(ev) = own(&open) {
+                            on_event(s, ev, tx);
+                        }
+                    })
+                    .on_key(move |s: &mut S, k: &KeyEvent, tx: &mut Tx| {
+                        let plain = !(k.mods.cmd || k.mods.ctrl || k.mods.alt || k.mods.shift || k.mods.logo);
+                        if matches!(k.key, Key::Enter) && plain {
+                            if let Some(ev) = own(&enter) {
+                                on_event(s, ev, tx);
+                            }
+                            return true;
+                        }
+                        false
+                    })
+            }
+            Some(url) => {
+                let (open, enter) = (url.clone(), url.clone());
+                // Where it really goes, read after its words (the reader's foot line, for VoiceOver).
+                let goes = inbox_html::check_link(&n.text, &url).map(|c| if c.mismatch { format!("Goes to {}, not where its words say", c.host) } else { format!("Goes to {}", c.host) });
+                // Rune presses an element on Space; Return, as for a link in a browser, here.
+                // A press or drag that lands on it with the pointer is the message's as anywhere
+                // else (a drag selects, from the link's own place), only the click is the link's.
+                let e = match goes {
+                    Some(d) => e.description(d),
+                    None => e,
+                };
+                e.href(url)
+                    .focusable(true)
+                    .radius(3.0)
+                    .cursor(Cursor::Pointer)
+                    .pointer_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                        let mut local = *d;
+                        local.x += x;
+                        local.y += y;
+                        let shift = tx.mods().shift;
+                        if let Some(ev) = access(s).and_then(|v| v.guard_mut("drag", |v| v.handle_drag(&local, shift, true)).flatten()) {
+                            on_event(s, ev, tx);
+                        }
+                    })
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        if let Some(ev) = open_link(&open) {
+                            on_event(s, ev, tx);
+                        }
+                    })
+                    .on_key(move |s: &mut S, k: &KeyEvent, tx: &mut Tx| {
+                        let plain = !(k.mods.cmd || k.mods.ctrl || k.mods.alt || k.mods.shift || k.mods.logo);
+                        if matches!(k.key, Key::Enter) && plain {
+                            if let Some(ev) = open_link(&enter) {
+                                on_event(s, ev, tx);
+                            }
+                            return true;
+                        }
+                        false
+                    })
+            }
+            None => e.role("link"),
+        },
+        A11yRole::Image => e.role("image"),
+        A11yRole::ListItem => e.role("listitem"),
+        A11yRole::Table { .. } => e.role("table"),
+        A11yRole::Row => e.role("row"),
+        A11yRole::Cell { header: true } => e.role("columnheader"),
+        A11yRole::Cell { header: false } => e.role("cell"),
+    }
+}
+
+/// With `INBOX_HTML_TIMING` set, how long interface-thread work took.
+/// The destination of the innermost link piece whose rectangle holds (x, y), in the document's points.
+fn link_at(nodes: &[A11yNode], x: f32, y: f32) -> Option<String> {
+    nodes.iter().rev().find(|n| n.url.is_some() && x >= n.rect[0] && x < n.rect[0] + n.rect[2] && y >= n.rect[1] && y < n.rect[1] + n.rect[3]).and_then(|n| n.url.clone())
+}
+
+fn timing(what: &str, t0: rune::time::Instant) {
+    if std::env::var_os("INBOX_HTML_TIMING").is_some() {
+        eprintln!("inbox-html-rune: {what} {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}

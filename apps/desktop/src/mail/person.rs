@@ -1,0 +1,312 @@
+//! The person the conversation under the cursor (or the open one) is with, for the right
+//! column: who they are, and the latest conversations with them, from the engine's own index
+//! (a search for mail from and to their address). Asked once the cursor rests on it, never
+//! while the person is searching (the engine keeps a few searches pageable), and kept for a
+//! while, so going back to someone shows them at once.
+
+use super::*;
+
+/// How long the cursor rests before their conversations are asked for.
+const REST: f64 = 0.25;
+/// Conversations shown, and people kept.
+const SHOWN: usize = 6;
+const KEPT: usize = 24;
+/// Conversations the command menu shows under a name.
+const NAMED: usize = 4;
+
+#[derive(Clone, Debug, Default)]
+pub struct Person {
+    /// Whose column it is: a lowercased address.
+    address: String,
+    due: f64,
+    /// The halves of the question still to ask (from them, to them), and the one out.
+    ask: Vec<bool>,
+    busy: bool,
+    known: Vec<Known>,
+    named: Named,
+    /// The person last shown, while the next list is on its way: (name, address).
+    last: Option<(String, Option<String>)>,
+}
+
+/// Mail from whoever the command menu's words name.
+#[derive(Clone, Debug, Default)]
+struct Named {
+    /// The words last asked about, and the ones the mail held is for.
+    asked: String,
+    words: String,
+    hits: Vec<Summary>,
+}
+
+#[derive(Clone, Debug)]
+struct Known {
+    address: String,
+    revision: u64,
+    /// What each half found.
+    from: Option<Vec<Summary>>,
+    to: Option<Vec<Summary>>,
+}
+
+/// A subject as it reads without its "Re:" and "Fwd:", for telling the same one twice.
+fn subject_key(subject: &str) -> String {
+    let mut s = subject.trim();
+    while let Some((_, rest)) = s.split_once(':').filter(|(h, _)| ["re", "fw", "fwd"].contains(&h.trim().to_lowercase().as_str())) {
+        s = rest.trim();
+    }
+    s.to_lowercase()
+}
+
+/// Whether a name, or a word of it, starts with what's typed.
+fn called(name: &str, typed: &str) -> bool {
+    let name = name.to_lowercase();
+    let at = |i: usize| name[i..].starts_with(typed);
+    !typed.is_empty() && (at(0) || name.match_indices(|c: char| !c.is_alphanumeric()).any(|(i, c)| at(i + c.len())))
+}
+
+/// The engine's search for mail from someone called these words ("from:ana from:ruiz").
+pub fn from_query(words: &str) -> String {
+    words.split_whitespace().map(|w| format!("from:{w}")).collect::<Vec<_>>().join(" ")
+}
+
+impl Mail {
+    /// The first recipient of the message being written (the app says as it changes).
+    pub fn set_writing_to(&mut self, to: Option<(String, String)>) {
+        if self.writing_to != to {
+            self.writing_to = to;
+            self.revs.reader += 1;
+        }
+    }
+
+    /// Whether the list is between two states, its rows not yet the ones the cursor is in: one on
+    /// its way, a reload due, or an Undo whose row comes back with the engine's list.
+    fn list_settling(&self) -> bool {
+        self.load.is_some() || self.landing.is_some() || self.reload_due.is_some() || self.undo_busy || !self.undos.is_empty()
+    }
+
+    /// The person the column is about: (name, address), or None where there's no one (no row, a
+    /// message being written, several picked, a row with no one else in it); while the list is
+    /// settling and the row isn't in it yet, the person it last showed.
+    pub fn person(&self) -> Option<(String, Option<String>)> {
+        // A message being written: its first recipient, once there is one.
+        if self.composing_new() {
+            let (name, address) = self.writing_to.clone().filter(|(_, a)| self.own_account(a).is_none())?;
+            return Some((if name.trim().is_empty() { address.clone() } else { name }, Some(address)));
+        }
+        // Nor while searching with nothing found (or typed): the row under it isn't the search's.
+        if self.picking() || self.in_drafts() || self.in_scheduled() || (self.finder.is_some() && self.found_hits().is_empty() && self.open_key().is_none()) {
+            return None;
+        }
+        // A list on its way, an Undo's row still awaited: the row it lands on isn't in it yet,
+        // and the column keeps the person it had rather than blinking out between the two.
+        let kept = || if self.list_settling() { self.who.last.clone() } else { None };
+        let Some(Item::Thread(key)) = self.cursor() else { return kept() };
+        let Some(s) = self.summary(&key) else { return kept() };
+        // The row is here: whoever else is in it, or no one at all (a note to self, a notice).
+        let (name, address) = self.other(&key, s)?;
+        (!name.trim().is_empty()).then_some((name, address))
+    }
+
+    /// The first participant who isn't the person themself under any of their addresses; None
+    /// where there's no one else (a note to self, a notice from their own address).
+    fn other(&self, key: &Key, s: &Summary) -> Option<(String, Option<String>)> {
+        let own = |a: Option<&str>| a.is_some_and(|a| self.own_account(a).is_some());
+        if let Some(p) = s.people.iter().find(|p| !p.me && !own(p.address.as_deref())) {
+            return Some((crate::parts::rows::without_relay(&p.name).to_owned(), p.address.clone()));
+        }
+        if s.people.is_empty() && !own(s.facts.sender_address.as_deref()) {
+            return Some((s.lead.clone(), s.facts.sender_address.clone()));
+        }
+        // Every sender is the person: whoever the open conversation's messages are also to.
+        let page = self.reader.page.as_ref().filter(|_| self.reader.key.as_ref() == Some(key))?;
+        page.messages.iter().flat_map(|m| m.header.to.iter().chain(&m.header.cc)).find(|p| p.address.as_deref().is_some_and(|a| !a.trim().is_empty()) && !own(p.address.as_deref())).map(|p| {
+            let name = if p.name.trim().is_empty() { p.address.clone().unwrap_or_default() } else { p.name.clone() };
+            (name, p.address.clone())
+        })
+    }
+
+    /// Their latest conversations with the person, newest first, less the one on screen, one a
+    /// subject; None until the engine has said.
+    pub fn person_recent(&self) -> Option<Vec<&Summary>> {
+        let address = self.person()?.1?.to_lowercase();
+        let k = self.who.known.iter().find(|k| k.address == address)?;
+        let (from, to) = (k.from.as_ref()?, k.to.as_ref()?);
+        let here = match self.cursor() {
+            Some(Item::Thread(key)) if !self.composing_new() => Some(key),
+            _ => None,
+        };
+        let mut all: Vec<&Summary> = from.iter().chain(to).filter(|s| Some(&s.key) != here.as_ref()).collect();
+        all.sort_by_key(|s| std::cmp::Reverse(s.facts.date));
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|s| seen.insert(subject_key(&s.facts.subject)));
+        all.truncate(SHOWN);
+        Some(all)
+    }
+
+    /// A conversation the column lists, not the mailbox.
+    pub(super) fn person_summary(&self, key: &Key) -> Option<&Summary> {
+        self.who.known.iter().flat_map(|k| k.from.iter().chain(&k.to).flatten()).chain(&self.who.named.hits).find(|s| s.key == *key)
+    }
+
+    /// After anything that may have moved the cursor: when to look again, if it's someone else.
+    pub(super) fn person_moved(&mut self, now: f64) -> Option<f64> {
+        let person = self.person();
+        // Kept while the list is settling (the column holds it); a row that's here with no one
+        // else in it, or a list that has landed with no one, keeps no one.
+        let present = matches!(self.cursor(), Some(Item::Thread(key)) if self.summary(&key).is_some());
+        if let Some(p) = &person {
+            self.who.last = Some(p.clone());
+        } else if present || !self.list_settling() {
+            self.who.last = None;
+        }
+        let address = person.and_then(|p| p.1).map(|a| a.to_lowercase()).unwrap_or_default();
+        if address == self.who.address {
+            return None;
+        }
+        self.who.address = address;
+        self.who.ask.clear();
+        if self.who.address.is_empty() {
+            return None;
+        }
+        self.who.due = now + REST;
+        let fresh = self.who.known.iter().any(|k| k.address == self.who.address && k.revision == self.latest && k.from.is_some() && k.to.is_some());
+        if !fresh {
+            self.who.ask = vec![true, false];
+        }
+        (!fresh).then_some(self.who.due)
+    }
+
+    /// The command menu's words, where they could be someone's name.
+    fn named_words(&self) -> Option<String> {
+        if self.finder.is_some() || !self.command_verb.is_empty() || self.label_for.is_some() {
+            return None;
+        }
+        let words = self.command_query().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let fits = words.chars().count() >= 2 && words.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '.' | '\'')) && words.chars().any(char::is_alphabetic);
+        fits.then_some(words)
+    }
+
+    /// Whether the typed words only add to, or take from, the words last answered: a name being
+    /// typed further, or rubbed out, whose search is still on its way.
+    fn named_near(&self, words: &str) -> bool {
+        let asked = &self.who.named.words;
+        !asked.is_empty() && (words.starts_with(asked.as_str()) || asked.starts_with(words))
+    }
+
+    /// The words the menu's mail is under: what's typed, where it only refines (or backs off) the
+    /// words the engine answered; else those words.
+    fn named_now(&self) -> String {
+        self.named_words().filter(|w| self.named_near(w)).unwrap_or_else(|| self.who.named.words.clone())
+    }
+
+    /// The menu's mail: the words under it, and the conversations under them, the engine's answer
+    /// or, while a fresher one is out, those of the answer still called the words.
+    fn named_rows(&self) -> Option<(String, Vec<&Summary>)> {
+        let words = self.named_words()?;
+        let named = &self.who.named;
+        let hits: Vec<&Summary> = if words == named.words {
+            named.hits.iter().collect()
+        } else if self.named_near(&words) {
+            // A letter typed or taken back: what was answered for the words before, narrowed to
+            // the rows still called the words, stands in until the engine says.
+            named.hits.iter().filter(|s| self.others(s).iter().any(|n| called(n, &words))).collect()
+        } else {
+            Vec::new()
+        };
+        (!hits.is_empty()).then(|| (words, hits))
+    }
+
+    /// Their latest mail under the command menu's words, then all of it: the engine's answer for
+    /// the words, or the rows of an answer for a word more or less, narrowed here; nothing where
+    /// no sender is called that.
+    pub(super) fn named_mail(&self) -> Vec<Command> {
+        let Some((words, hits)) = self.named_rows() else { return Vec::new() };
+        let row = |label: String, event: Event| Command { group: inbox_core::Group::Mail, label, event, keys: &[], chord: None, checked: None };
+        let mut out: Vec<Command> = hits.iter().take(NAMED).map(|s| row(s.facts.subject.clone(), Event::Activate(Item::Thread(s.key.clone())))).collect();
+        // Whose mail it is, where every result is one person's; the words, where it isn't.
+        let whose = |s: &Summary| self.others(s).into_iter().find(|n| called(n, &words));
+        let one = whose(hits[0]).filter(|one| hits.iter().all(|s| whose(s).as_ref() == Some(one)));
+        let all = one.unwrap_or_else(|| format!("“{words}”"));
+        out.push(row(format!("All mail from {all}"), Event::FindWith(format!("{} ", from_query(&words)))));
+        out
+    }
+
+    /// Everyone in a conversation but the person themself, by name.
+    fn others(&self, s: &Summary) -> Vec<String> {
+        s.people.iter().filter(|p| !p.me && !p.address.as_deref().is_some_and(|a| self.own_account(a).is_some())).map(|p| crate::parts::rows::without_relay(&p.name).to_owned()).collect()
+    }
+
+    /// Who a result under the menu's words is with: whoever is called that, else whoever else is
+    /// in it; "Me" for mail with no one else in it.
+    pub fn named_other(&self, s: &Summary) -> String {
+        let words = self.named_now();
+        let others = self.others(s);
+        others.iter().find(|n| called(n, &words)).or(others.first()).cloned().unwrap_or_else(|| "Me".to_owned())
+    }
+
+    /// Someone in the results is called what's typed.
+    pub(super) fn names_someone(&self) -> bool {
+        let words = self.named_now();
+        self.who.named.hits.iter().any(|s| self.others(s).iter().any(|n| called(n, &words)))
+    }
+
+    fn named_answer(&mut self, words: String, page: Option<inbox_api::SearchPage>) {
+        // The row under the menu's cursor stays under it as mail comes in above.
+        let at = match &self.overlay {
+            Overlay::Commands { active, .. } if *active > 0 => self.filtered_commands().get(*active).map(|c| c.event.clone()),
+            _ => None,
+        };
+        let mut hits: Vec<Summary> = page.map(|p| p.hits.into_iter().map(|h| h.row).collect()).unwrap_or_default();
+        hits.sort_by_key(|s| std::cmp::Reverse(s.facts.date));
+        // The engine's top results come again in their place by date.
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|s| seen.insert(s.key.clone()));
+        self.who.named = Named { asked: self.who.named.asked.clone(), words, hits };
+        if let Some(event) = at
+            && let Some(n) = self.filtered_commands().iter().position(|c| c.event == event)
+            && let Overlay::Commands { active, .. } = &mut self.overlay
+        {
+            *active = n;
+        }
+        self.revs.overlay += 1;
+    }
+
+    pub(super) fn person_request(&mut self) -> Option<Req> {
+        if let Some(words) = self.named_words().filter(|w| !self.who.busy && *w != self.who.named.asked) {
+            self.who.named.asked = words.clone();
+            self.who.busy = true;
+            return Some(Req::Person { address: words, to: false });
+        }
+        if self.who.busy || self.who.ask.is_empty() || self.last_now < self.who.due || self.finder.is_some() || self.who.address.is_empty() {
+            return None;
+        }
+        // An address is one word to search's parser; anything else isn't asked.
+        if self.who.address.chars().any(|c| c.is_whitespace() || c == '"') {
+            self.who.ask.clear();
+            return None;
+        }
+        let to = self.who.ask.remove(0);
+        self.who.busy = true;
+        Some(Req::Person { address: self.who.address.clone(), to })
+    }
+
+    pub(super) fn person_answer(&mut self, address: String, to: bool, page: Option<inbox_api::SearchPage>) {
+        self.who.busy = false;
+        // A person by address, or the command menu's words.
+        if !address.contains('@') {
+            return self.named_answer(address, page);
+        }
+        let rows: Vec<Summary> = page.map(|p| p.hits.into_iter().map(|h| h.row).collect()).unwrap_or_default();
+        let revision = self.latest;
+        let at = match self.who.known.iter().position(|k| k.address == address) {
+            Some(at) => at,
+            None => {
+                self.who.known.truncate(KEPT - 1);
+                self.who.known.insert(0, Known { address, revision, from: None, to: None });
+                0
+            }
+        };
+        let k = &mut self.who.known[at];
+        k.revision = revision;
+        if to { k.to = Some(rows) } else { k.from = Some(rows) }
+        self.revs.reader += 1;
+    }
+}

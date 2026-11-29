@@ -1,0 +1,26 @@
+//! The universal inbox's core: the provider-neutral mail model, a seeded synthetic mailbox, the
+//! view specs behind the four presets, the queries and sections they make, local actions with
+//! undo, and settings stored as a preset plus the person's changes. No UI and no I/O: the app
+//! reads the state and runs the effects [`Inbox::step`] returns.
+
+pub mod commands;
+pub mod data;
+pub mod format;
+mod html_text;
+pub mod inbox;
+pub mod list;
+pub mod mailbox;
+pub mod model;
+mod random;
+pub mod settings;
+pub mod time;
+pub mod views;
+
+pub use commands::{COMMAND_MENU, Command, Group, Hotkey, Key};
+pub use html_text::html_to_text;
+pub use inbox::{Effect, Effects, Event, Focus, FocusTarget, Inbox, Notice, NoticeKind, Overlay, Reply, Revisions, Selection, SwitchEntry, Undo};
+pub use list::{BuiltList, Item, ListItem, Route, Tab};
+pub use mailbox::{Directory, MailScope};
+pub use settings::{Accent, Appearance, Settings, Signature, TextSize};
+pub use time::LocalClock;
+pub use views::{Density, PresetId, ReaderPosition, RowTemplate, View, ViewSpec};

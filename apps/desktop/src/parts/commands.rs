@@ -1,0 +1,294 @@
+//! The command menu (⌘K, Ctrl+K elsewhere): every command for the current state, searchable,
+//! each with its keys beside it. A raised sheet under the bar, over a faint scrim: the search
+//! field in reading size, then quiet groups of rows. Going to an account shows its unread count.
+
+use std::collections::HashMap;
+
+use inbox_core::MailScope;
+use rune::{El, Key, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, TextInput, glyphs};
+
+use crate::host::Host;
+use crate::mail::commands::Command;
+use crate::mail::{Event, Item, Mail, Overlay};
+use crate::keys;
+use crate::parts::keycap;
+use crate::theme::{self, ty, weight};
+
+/// The search field's key.
+pub const INPUT_KEY: &str = "command-input";
+
+/// A row key for index `index`, for when no command there has one of its own.
+pub fn row_key(index: usize) -> String {
+    format!("command-{index}")
+}
+
+/// A command's row key before repeats are told apart: a conversation's own, or its group and
+/// label ("/" in a label would split a key path).
+fn item_key_base(c: &Command) -> String {
+    match &c.event {
+        Event::Activate(Item::Thread(k)) => format!("cmd-thread-{}", crate::mail::key_str(k)),
+        _ => format!("cmd-{}-{}", c.group.name(), c.label.replace('/', "_")),
+    }
+}
+
+/// The row keys of `commands`, each unique: a key that repeats takes `-1`, `-2` after it.
+fn row_keys(commands: &[Command]) -> Vec<String> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut keys = Vec::with_capacity(commands.len());
+    for c in commands {
+        let base = item_key_base(c);
+        let occ = seen.entry(base.clone()).or_insert(0);
+        keys.push(if *occ == 0 { base } else { format!("{base}-{}", *occ) });
+        *occ += 1;
+    }
+    keys
+}
+
+/// The row key of the command at `index` of the filtered list, for scrolling it into view and
+/// for the field's active descendant.
+pub fn active_row_key(mail: &Mail, index: usize) -> String {
+    let commands = mail.filtered_commands();
+    row_keys(&commands).get(index).cloned().unwrap_or_else(|| row_key(index))
+}
+
+/// Unread conversations in a mailbox, for the "Go to" rows.
+fn unread_in(mail: &Mail, scope: &MailScope) -> usize {
+    match scope {
+        MailScope::Starred => 0,
+        other => mail.directory().shown_unread(other),
+    }
+}
+
+fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &Command, active: bool) -> El {
+    let i = theme::ink(k.dark);
+    let mut r = row()
+        .key(item_key)
+        .role("option")
+        .label(c.label.clone())
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        // Under a verb standing before the field ("Label as"), each row is the name alone (65).
+        .child(text(c.label.strip_prefix(mail.command_verb()).filter(|_| !mail.command_verb().is_empty()).unwrap_or(&c.label).to_owned()).key("cmd-label").font(weight(ty::ROW, 400.0)).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden());
+    // A conversation (someone's mail under their name): who it's from before it, and its date.
+    if let Event::Activate(Item::Thread(key)) = &c.event
+        && let Some(s) = mail.summary(key)
+    {
+        let who = mail.named_other(s);
+        let when = mail.clock().list_date(s.facts.date);
+        let subject = crate::words::subject(&s.facts.subject);
+        r = row()
+            .key(item_key)
+            .role("option")
+            .label(format!("{who}, {subject}, {when}"))
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .radius(8.0)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            .child(text(who).key("conv-who").font(weight(ty::ROW, 400.0)).color(i.text).truncate().max_w(200.0).a11y_hidden())
+            .child(text(subject).key("conv-subject").font(weight(ty::ROW, 400.0)).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+            .child(text(when).key("conv-when").font(ty::META).color(i.faint).a11y_hidden());
+    }
+    if let Event::SetScope(scope) = &c.event {
+        let n = unread_in(mail, scope);
+        if n > 0 {
+            r = r.child(text(n.to_string()).key("cmd-unread").font(ty::META).color(i.faint).a11y_hidden());
+        }
+    }
+    // Ticked or not only where the command is a toggle: "Search mail for …" isn't "unchecked" (87).
+    if let Some(on) = c.checked {
+        r = r.checked(on);
+    }
+    if c.checked == Some(true) {
+        r = r.child(icon(&glyphs::CHECK, 14.0).key("cmd-check").color(i.muted).a11y_hidden());
+    }
+    if let Some(chord) = c.chord {
+        r = r.shortcut_hint(chord).child(keycap::words(k, chord).key("cmd-shortcut"));
+    } else if let Some(key) = c.keys.first() {
+        r = r.shortcut_hint(keys::label(key)).child(keycap::words_for(k, key).key("cmd-shortcut"));
+    }
+    r = k.interactive(r);
+    if active {
+        r = r.fill(i.cursor);
+    }
+    r.on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::CommandPick(index), tx))
+}
+
+/// Mounts the menu in `layer` while it's open.
+pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut Vec<El>) {
+    let Overlay::Commands { active, .. } = mail.overlay() else { return };
+    let active = *active;
+    let i = theme::ink(k.dark);
+    let commands = mail.filtered_commands();
+    let keys = row_keys(&commands);
+    let field = TextInput::new(query)
+        .plain()
+        .large()
+        .placeholder(if mail.command_verb().is_empty() { "Search mail, or type a command" } else { "" })
+        // The dialog is "Command menu"; the field says what it's for, not the name again (87).
+        .label("Search mail, or type a command")
+        .active_descendant(Some(keys.get(active).cloned().unwrap_or_else(|| row_key(active))))
+        .on_edit(|s: &mut S| s.query_edit())
+        .on_change(|s: &mut S, tx: &mut Tx| {
+            let text = s.query_edit().text.clone();
+            s.send(Event::CommandQuery(text), tx);
+        })
+        .on_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            // A composition (Japanese, Chinese, Korean): the arrows and Tab are the input method's.
+            if s.query_edit().is_composing() {
+                return true;
+            }
+            // L held (it opens this as "Label as "), and a held Return, act once (4B2).
+            if s.opener_blocks(ev, tx) || (tx.key_repeat() && matches!(ev.key, Key::Enter | Key::Escape)) {
+                return true;
+            }
+            let event = match ev.key {
+                Key::Backspace if s.query_edit().text.is_empty() && !s.mail().command_verb().is_empty() => Event::CommandVerbOff,
+                Key::Up => Event::CommandMove(-1),
+                Key::Down => Event::CommandMove(1),
+                Key::Enter => Event::CommandRun,
+                Key::Escape => Event::CloseOverlay,
+                _ => return false,
+            };
+            s.send(event, tx);
+            true
+        })
+        .build(k)
+        .key(INPUT_KEY)
+        .label(if mail.command_verb().is_empty() { "Search mail and commands".to_owned() } else { format!("{}…", mail.command_verb().trim_end()) });
+    // L and V's verb, fixed before the field ("Label as"): what's typed is only the name.
+    let verb = mail.command_verb().trim_end().to_owned();
+    let field = if verb.is_empty() {
+        field
+    } else {
+        row().key("command-verb-field").w_full().gap(8.0).center_y().pl(16.0).child(text(verb).font(ty::CONTROL).color(i.muted).a11y_hidden()).child(field.grow(1.0).shrink().min_w(0.0))
+    };
+    let mut list = col().key("command-list").role("listbox").label("Commands").w_full().px(8.0).pb(8.0);
+    let mut group = None;
+    for (n, c) in commands.iter().enumerate() {
+        if group != Some(c.group) {
+            let top = if group.is_none() { 6.0 } else { 14.0 };
+            list = list.child(
+                row()
+                    .key(format!("group-{}", c.group.name()))
+                    .h(26.0 + top)
+                    .pt(top)
+                    .px(12.0)
+                    .center_y()
+                    .child(text(c.group.name()).font(ty::HEADING).color(i.faint)),
+            );
+            group = Some(c.group);
+        }
+        list = list.child(command_row::<S>(k, mail, n, &keys[n], c, n == active));
+    }
+    if commands.is_empty() {
+        let q = mail.command_query().trim().to_owned();
+        // "Go to date …" before a month and year is typed: what it takes.
+        // Words after it that aren't a month and year: said so (6W3), not "no match".
+        let date_hint = q.to_lowercase().strip_prefix(&crate::mail::commands::DATE_VERB.trim().to_lowercase()).map(|rest| {
+            if rest.trim().is_empty() { "Type a month and year, like March 2019".to_owned() } else { "That isn't a date Inbox understands.".to_owned() }
+        });
+        // "Label as …" or "Move to …" with conversations picked in several accounts: why none
+        // is offered (7W1).
+        let lower = q.to_lowercase();
+        let across = (lower.starts_with("label as") || lower.starts_with("move to")) && mail.picking() && mail.alone_target().is_none() && mail.picks_span_accounts();
+        let across = across.then(|| if lower.starts_with("label as") { crate::words::LABEL_ACROSS } else { crate::words::MOVE_ACROSS }.to_owned());
+        // "Label as …" for a conversation whose account has no labels to give: why.
+        let why = q.to_lowercase().starts_with("label as").then(|| {
+            let account = match mail.alone_target().map(|k| crate::mail::Item::Thread(k.clone())).or_else(|| mail.cursor()) {
+                Some(crate::mail::Item::Thread(key)) => mail.directory().account(&key.account),
+                _ => None,
+            }?;
+            let rights = crate::mail::dir::Rights::of(account);
+            (!rights.label).then(|| {
+                if mail.directory().demo() {
+                    "The demo mail has no labels.".to_owned()
+                } else if rights.read_only() {
+                    crate::words::READ_ONLY.to_owned()
+                } else {
+                    format!("{} has no labels.", account.info.name)
+                }
+            })
+        });
+        // "Move to …" for a folder account's conversation it can't move (L opens it there too):
+        // why, in folder words.
+        let why = why.flatten().or_else(|| {
+            if !q.to_lowercase().starts_with("move to") {
+                return None;
+            }
+            let account = match mail.alone_target().map(|k| crate::mail::Item::Thread(k.clone())).or_else(|| mail.cursor()) {
+                Some(crate::mail::Item::Thread(key)) => mail.directory().account(&key.account),
+                _ => None,
+            }?;
+            let rights = crate::mail::dir::Rights::of(account);
+            (crate::mail::dir::folders(account) && !rights.move_to).then(|| crate::words::cant_move(mail.directory().demo(), rights.read_only(), &account.info.name))
+        });
+        // New label or Rename with nothing typed yet: what to type, not "no match".
+        let why = why.or_else(|| {
+            mail.label_for().map(|(_, target)| match target {
+                None => "Type the new label's name.".to_owned(),
+                Some(_) => "Type the label's new name.".to_owned(),
+            })
+        });
+        // Remind me: the words aren't a time.
+        let why = why.or_else(|| q.strip_prefix(crate::mail::commands::REMIND_VERB.trim_end()).map(str::trim).filter(|t| !t.is_empty()).map(crate::words::not_a_time));
+        // Label as, Move to: there's none by that name.
+        let why = why.or_else(|| {
+            let named = |verb: &str| q.get(..verb.len()).filter(|v| v.eq_ignore_ascii_case(verb)).map(|_| q[verb.len()..].trim().to_owned()).filter(|n| !n.is_empty());
+            let folders = match mail.alone_target().map(|k| crate::mail::Item::Thread(k.clone())).or_else(|| mail.cursor()) {
+                Some(crate::mail::Item::Thread(key)) => mail.directory().folders(&key.account),
+                _ => false,
+            };
+            named("label as").or_else(|| named("move to")).map(|n| crate::words::no_such_mailbox(folders, &n))
+        });
+        let words = date_hint.or(across).or(why).unwrap_or_else(|| format!("No mail or commands match “{q}”"));
+        list = list.child(row().w_full().min_h(44.0).py(8.0).px(12.0).center_y().child(text(words).font(ty::ROW).color(i.muted).w_full().min_w(0.0).wrap().max_lines(3)));
+    }
+    let close = |s: &mut S| s.send_quiet(Event::CloseOverlay);
+    // In a short window it opens nearer the top and its list stops above the window's foot
+    // (640x440: it ran off it).
+    let window = rune::memo::layout_size("window").map_or(900.0, |[_, h]| h);
+    let top = theme::frame::safe()[0] + ((window - 440.0) * 0.4 + 24.0).clamp(24.0, 96.0);
+    let most = (window - top - 16.0 - 57.0).clamp(120.0, 420.0);
+    let panel = col()
+        .key("command-menu")
+        .role("dialog")
+        .label("Command menu")
+        .w_full()
+        .max_w(620.0)
+        .radius(14.0)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .clip_rounded(14.0)
+        // Whole the frame it opens and gone the frame it closes: text never fades through
+        // text (appearance 14). The scrim under it still fades.
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .modal(true, close)
+        .modal_click_outside(true)
+        .child(
+            row()
+                .w_full()
+                .h(56.0)
+                .pl(18.0)
+                .pr(12.0)
+                .gap(4.0)
+                .center_y()
+                .child(icon(&glyphs::SEARCH, 16.0).color(i.faint).a11y_hidden())
+                .child(field.grow(1.0)),
+        )
+        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
+        // Named as search's is (68): the list inside it is "Commands".
+        .child(col().key("command-scroll").label("Results").w_full().min_h(most.min(260.0)).max_h(most).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(20.0).child(list));
+    let panel = k.elevate(panel, &k.elevation.overlay);
+    layer.push(el().key("command-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
+    layer.push(col().key("command-layer").absolute(0.0, 0.0).w_full().h_full().padding(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
+}

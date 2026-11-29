@@ -1,0 +1,769 @@
+//! Local compose values and the immutable plain-text RFC 5322 submission.
+pub mod facts;
+pub mod html_body;
+pub mod invite;
+pub mod markup;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use lettre::{
+    Message,
+    message::{
+        Body, Mailbox, MultiPart, SinglePart,
+        header::{ContentDisposition, ContentTransferEncoding, ContentType, HeaderName, HeaderValue},
+    },
+};
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    New,
+    Reply,
+    ReplyAll,
+    Forward,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fields {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+}
+/// Where a draft is saved (round 8), as the engine says on every Draft it answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftServer {
+    /// Only on this Mac: never wanted on the server (empty, a demo account), or not yet.
+    #[default]
+    Local,
+    /// A newer revision waits for a quiet moment (about 10 s) or FlushDraft.
+    Pending,
+    Saving,
+    /// The account has this revision, since `at_ms`. "Saved" only when `revision` is the
+    /// draft's own.
+    Saved { revision: i64, at_ms: i64 },
+    /// Not reached: "offline", "unavailable", "rateLimited"…; tried again at `next_try_ms`.
+    Waiting { reason: String, next_try_ms: Option<i64> },
+    /// Never saved there: "readOnly" (changes aren't allowed), "server" (it can't keep
+    /// drafts: no Drafts folder, no UIDPLUS), "tooLarge" (over Gmail's simple upload).
+    Off { why: String },
+    /// Changed elsewhere since the last save (the phone, the web): not overwritten; both
+    /// exist ("This draft was changed elsewhere": ResolveDraft keeps this one).
+    Conflict { remote_at_ms: i64 },
+    /// Deleted elsewhere; it is still here.
+    DeletedElsewhere,
+    /// Sent elsewhere: the local draft is gone (answered once, with the last revision).
+    SentElsewhere,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    /// Where it is saved: set by the engine on each answer, never stored with the draft.
+    #[serde(skip)]
+    pub server: DraftServer,
+    /// On a conflict (round 11): the other version's message on the account, set by the
+    /// engine with `server`, never stored.
+    #[serde(skip)]
+    pub other_version: Option<String>,
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    pub id: String,
+    pub account: String,
+    pub revision: i64,
+    pub mode: Mode,
+    pub fields: Fields,
+    pub thread: Option<String>,
+    pub parent_id: Option<String>,
+    pub refs: Vec<String>,
+    /// Files the message carries, in order: copies the engine holds (see AttachFile).
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachment>,
+}
+/// A file on a draft. The bytes are the engine's own copy (content-addressed by `blob`), taken
+/// when the file was attached, so moving or editing the original later changes nothing sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// The copy's name in the profile's outgoing-blobs folder; empty while a forwarded part is
+    /// still being fetched.
+    pub blob: String,
+    /// The copy's SHA-256 (hex), checked before it is sent; empty for copies taken before it
+    /// was kept (round 5), which are checked by size only.
+    #[serde(default)]
+    pub sha256: String,
+    /// When the copy was taken (UTC ms): "the copy attached is from 21:40".
+    pub taken_ms: i64,
+    pub state: AttachState,
+    /// A forwarded message's part this came from (message ID, part), if any.
+    #[serde(default)]
+    pub source: Option<(String, String)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttachState {
+    Ready,
+    Fetching { received: u64, total: Option<u64> },
+    Failed { reason: String },
+}
+pub struct Origin {
+    /// When the answered message was sent (UTC ms), for the quote's first line.
+    pub date_ms: Option<i64>,
+    pub delivery_addresses: Vec<String>,
+    pub thread: String,
+    pub mid: String,
+    pub refs: Vec<String>,
+    pub reply_to: Vec<String>,
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub text: String,
+}
+pub fn bare_id(value: &str) -> Option<&str> {
+    let id = value.trim();
+    let id = id
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(id);
+    (id.len() <= 254
+        && id.contains('@')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\\')))
+    .then_some(id)
+}
+/// The address in "Name <a@b>" or "a@b", lowercased; None when it is not an address.
+/// Round 12: the address of this account a message arrived at, for From in a reply and for the
+/// reader: an address of the account's other than its primary among the delivery headers (the
+/// alias it was delivered to, Delivered-To from the earliest hop, or forwarded from), else the
+/// primary when Gmail delivered to it and it is in To or Cc, else the first of the account's
+/// addresses in To, then Cc, else any of them among the delivery headers. None: none of them.
+pub fn arrived_at(own: &[String], primary: Option<&str>, delivery: &[String], to: &[String], cc: &[String]) -> Option<String> {
+    let mine = |v: &str| email_of(v).filter(|e| own.iter().any(|o| o.eq_ignore_ascii_case(e)));
+    let primary = primary.and_then(email_of);
+    let is_primary = |e: &str| primary.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(e));
+    if let Some(e) = delivery.iter().filter_map(|v| mine(v)).find(|e| !is_primary(e)) {
+        return Some(e);
+    }
+    let named = |e: &str| to.iter().chain(cc).filter_map(|v| email_of(v)).any(|x| x.eq_ignore_ascii_case(e));
+    if let Some(e) = delivery.iter().filter_map(|v| mine(v)).find(|e| is_primary(e) && named(e)) {
+        return Some(e);
+    }
+    to.iter().chain(cc).filter_map(|v| mine(v)).next().or_else(|| delivery.iter().filter_map(|v| mine(v)).next())
+}
+pub fn email_of(v: &str) -> Option<String> {
+    if let Ok(m) = v.trim().parse::<Mailbox>() {
+        return Some(m.email.to_string().to_ascii_lowercase());
+    }
+    let bare = v.trim().trim_start_matches('<').trim_end_matches('>').trim();
+    (bare.contains('@') && !bare.contains(char::is_whitespace)).then(|| bare.to_ascii_lowercase())
+}
+/// One recipient per address across To, Cc and Bcc (To first, then Cc, then Bcc), keeping the
+/// form with a name ("Alex Kim <alex@…>" over "alex@…") in the first place it appeared.
+pub fn normalize_recipients(f: &mut Fields) {
+    let mut seen: Vec<(String, usize, usize)> = vec![];
+    let mut lists = [std::mem::take(&mut f.to), std::mem::take(&mut f.cc), std::mem::take(&mut f.bcc)];
+    let mut out: [Vec<String>; 3] = [vec![], vec![], vec![]];
+    for (n, list) in lists.iter_mut().enumerate() {
+        for v in list.drain(..) {
+            let key = email_of(&v).unwrap_or_else(|| v.trim().to_lowercase());
+            match seen.iter().find(|(k, _, _)| *k == key) {
+                Some(&(_, l, i)) => {
+                    if !out[l][i].contains('<') && v.contains('<') {
+                        out[l][i] = v;
+                    }
+                }
+                None => {
+                    seen.push((key, n, out[n].len()));
+                    out[n].push(v);
+                }
+            }
+        }
+    }
+    let [to, cc, bcc] = out;
+    (f.to, f.cc, f.bcc) = (to, cc, bcc);
+}
+/// RFC 5322 date in a given offset: "Wed, 25 Nov 2026 22:30:03 -0500".
+pub fn rfc5322_date(ms: i64, offset_s: i32) -> String {
+    let t = ms.div_euclid(1000) + i64::from(offset_s);
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
+    let sign = if offset_s < 0 { '-' } else { '+' };
+    let off = offset_s.unsigned_abs() / 60;
+    format!("{wd}, {d} {mon} {y} {:02}:{:02}:{:02} {sign}{:02}{:02}", secs / 3600, secs / 60 % 60, secs % 60, off / 60, off % 60)
+}
+/// "Re: " or "Fwd: " in front unless the subject already starts with it (any case); other
+/// languages' prefixes are the sender's and stay ("AW: Termin" becomes "Re: AW: Termin").
+pub fn prefixed(subject: &str, mode: Mode) -> String {
+    let s = subject.trim_start();
+    let lower = s.to_lowercase();
+    match mode {
+        Mode::Reply | Mode::ReplyAll if !lower.starts_with("re:") => format!("Re: {s}"),
+        Mode::Forward if !lower.starts_with("fwd:") && !lower.starts_with("fw:") => format!("Fwd: {s}"),
+        _ => s.to_string(),
+    }
+}
+/// `own`: every address that is the person's on this account (its address and sign-in, every
+/// send-as identity); the answered message's delivery addresses count too.
+pub fn make_draft(a: &str, own: &[String], mode: Mode, o: Option<Origin>) -> Option<Draft> {
+    make_draft_at(a, own, mode, o, 0)
+}
+/// make_draft, with the quote's date in the person's offset from UTC (seconds).
+pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, offset_s: i32) -> Option<Draft> {
+    let mut d = Draft {
+        server: DraftServer::Local,
+        other_version: None,
+        attachments: vec![],
+        quote: String::new(),
+        from: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        account: a.into(),
+        revision: 1,
+        mode,
+        fields: Fields::default(),
+        thread: None,
+        parent_id: None,
+        refs: vec![],
+    };
+    if mode == Mode::New {
+        return o.is_none().then_some(d);
+    }
+    let o = o?;
+    // A message with no Message-ID can still be answered or forwarded, without threading
+    // headers (as mainstream clients do).
+    let mid = bare_id(&o.mid).filter(|m| !m.is_empty()).map(str::to_owned);
+    d.thread = Some(o.thread);
+    d.parent_id = mid.clone();
+    // The original's References, then the answered id, each id once at its first place.
+    if let Some(mid) = &mid {
+        for r in o.refs.iter().filter_map(|r| bare_id(r)).chain(std::iter::once(mid.as_str())) {
+            if !d.refs.iter().any(|x| x == r) {
+                d.refs.push(r.to_owned());
+            }
+        }
+    }
+    if d.refs.len() > 32 {
+        d.refs.drain(1..d.refs.len() - 31);
+    }
+    // Re: / Fwd: in front; Gmail threads by References whatever the prefix.
+    d.fields.subject = prefixed(&o.subject, mode);
+    let mine = own
+        .iter()
+        .chain(&o.delivery_addresses)
+        .filter_map(|v| email_of(v))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut seen = mine.clone();
+    let mut add = |v: &str, out: &mut Vec<String>| {
+        if let Some(e) = email_of(v)
+            && seen.insert(e)
+        {
+            out.push(v.trim().into())
+        }
+    };
+    if mode != Mode::Forward {
+        // Compare the sender by address, so "Name <me@…>" is the person too.
+        let from_me = email_of(&o.from).is_some_and(|e| mine.contains(&e));
+        if from_me {
+            for v in &o.to {
+                add(v, &mut d.fields.to)
+            }
+            // Mail only to the person's own addresses. From one of them to another (jordan@fieldnote.example
+            // to jordan@postbox.example, one message in Sent and Inbox): answered as the address it
+            // arrived at answers, to the one it came from. A note to self (to the same address):
+            // to that address.
+            if d.fields.to.is_empty() {
+                let first = o.to.iter().find(|v| email_of(v).is_some()).cloned();
+                let to_other = first.as_deref().and_then(email_of).is_some_and(|t| email_of(&o.from).is_some_and(|f| f != t));
+                d.fields.to = if to_other { vec![o.from.clone()] } else { first.into_iter().collect() };
+                if d.fields.to.is_empty() {
+                    d.fields.to.push(o.from.clone());
+                }
+            }
+        } else if o.reply_to.is_empty() {
+            add(&o.from, &mut d.fields.to)
+        } else {
+            for v in &o.reply_to {
+                // A Reply-To that is the sender's own address keeps the sender's name.
+                let named = email_of(v).is_some_and(|e| email_of(&o.from).as_deref() == Some(e.as_str()));
+                add(if named { &o.from } else { v }, &mut d.fields.to)
+            }
+        }
+        if mode == Mode::ReplyAll {
+            for v in o.to.iter().chain(o.cc.iter()) {
+                add(v, &mut d.fields.cc)
+            }
+        }
+    }
+    let when = o.date_ms.map(|ms| rfc5322_date(ms, offset_s));
+    let mut body = if mode == Mode::Forward {
+        // A forward is a header block, then the original's text as it was.
+        let mut b = String::from("\n\n---------- Forwarded message ----------\n");
+        b.push_str(&format!("From: {}\n", o.from));
+        if let Some(w) = &when {
+            b.push_str(&format!("Date: {w}\n"));
+        }
+        b.push_str(&format!("Subject: {}\n", o.subject));
+        if !o.to.is_empty() {
+            b.push_str(&format!("To: {}\n", o.to.join(", ")));
+        }
+        if !o.cc.is_empty() {
+            b.push_str(&format!("Cc: {}\n", o.cc.join(", ")));
+        }
+        b.push('\n');
+        b
+    } else {
+        match &when {
+            Some(w) => format!("\n\nOn {w}, {} wrote:\n", o.from),
+            None => format!("\n\n{} wrote:\n", o.from),
+        }
+    };
+    for line in o.text.lines() {
+        if body.len() + line.len() > 256 * 1024 {
+            body.push_str(if mode == Mode::Forward { "[…]\n" } else { "> […]\n" });
+            break;
+        }
+        if mode != Mode::Forward {
+            body.push_str(if line.starts_with('>') { ">" } else { "> " });
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    d.quote = body[2..].to_owned();
+    d.fields.body = body;
+    normalize_recipients(&mut d.fields);
+    Some(d)
+}
+pub fn fields_fit(f: &Fields) -> bool {
+    f.body.len() <= 1024 * 1024
+        && f.subject.len() <= 2048
+        && !f.subject.chars().any(char::is_control)
+        && f.to.len() + f.cc.len() + f.bcc.len() <= 100
+        && f.to
+            .iter()
+            .chain(&f.cc)
+            .chain(&f.bcc)
+            .all(|s| s.len() <= 512 && !s.chars().any(char::is_control))
+}
+pub struct Frozen {
+    pub mid: String,
+    pub raw: Vec<u8>,
+    pub envelope: Vec<String>,
+}
+/// A fresh random id (UUID v4, hyphenated).
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+/// A file going out with a message.
+pub struct OutFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+pub fn freeze(d: &Draft, name: &str, addr: &str) -> Option<Frozen> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |v| v.as_millis() as i64);
+    freeze_at(d, name, addr, now, 0, &[])
+}
+/// A filename safe on any system: no path separators, controls or direction marks; no leading
+/// dots; a Windows device name gets a "_"; at most 200 bytes with the extension kept.
+pub fn safe_filename(v: &str) -> String {
+    let mut s: String = v
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}'))
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    s = s.trim().trim_start_matches('.').trim().to_string();
+    let (stem, ext) = match s.rfind('.') {
+        Some(i) if i > 0 && s.len() - i <= 12 => (s[..i].to_string(), s[i..].to_string()),
+        _ => (s.clone(), String::new()),
+    };
+    if ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3"].contains(&stem.to_ascii_lowercase().as_str()) {
+        s = format!("_{s}");
+    }
+    if s.len() > 200 {
+        let mut stem = stem;
+        while stem.len() + ext.len() > 200 {
+            stem.pop();
+        }
+        s = stem + &ext;
+    }
+    if s.is_empty() { "attachment".into() } else { s }
+}
+/// The RFC 5322 message: MIME-Version, the text in 7bit, quoted-printable or base64 as suits it,
+/// Date in the sender's offset, a Message-ID at the sender's domain, threading headers, and the
+/// files as a multipart/mixed (names in RFC 2231 and RFC 2047 both; a forwarded message as
+/// message/rfc822). Bcc is kept in the frozen copy for Sent and dropped on the wire (smtp_bytes).
+pub fn freeze_at(d: &Draft, name: &str, addr: &str, now_ms: i64, offset_s: i32, files: &[OutFile]) -> Option<Frozen> {
+    freeze_draft_at(d, name, addr, now_ms, offset_s, files, None, None)
+}
+/// The app's own header naming one save of a draft (round 13): a draft keeps one Message-ID for
+/// its life, so a change made elsewhere, or a save of ours whose answer was lost, is told by this.
+/// Never on a message sent.
+pub const DRAFT_REVISION: &str = "X-Inbox-Draft-Revision";
+/// freeze_at with the draft's own Message-ID (`mid`, kept for its life; a new one when None or
+/// unusable) and, for a save to the account, the save's revision marker (DRAFT_REVISION).
+#[allow(clippy::too_many_arguments, reason = "freeze_at's, with the draft's Message-ID and the save's marker")]
+pub fn freeze_draft_at(d: &Draft, name: &str, addr: &str, now_ms: i64, offset_s: i32, files: &[OutFile], mid: Option<&str>, revision: Option<&str>) -> Option<Frozen> {
+    if !fields_fit(&d.fields)
+        || name.chars().any(char::is_control)
+        || addr.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let from = Mailbox::new(Some(name.into()), addr.parse().ok()?);
+    // At the sending identity's domain (RFC 5322 §3.6.4), never a local name.
+    let domain = addr.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).filter(|d| d.contains('.'))?;
+    let mid = mid.and_then(bare_id).filter(|m| !m.contains(['<', '>', ' '])).map(str::to_owned).unwrap_or_else(|| format!("{}@{domain}", uuid::Uuid::new_v4()));
+    let mut b = Message::builder()
+        .from(from)
+        .message_id(Some(format!("<{mid}>")))
+        .subject(&d.fields.subject)
+        .raw_header(HeaderValue::new(HeaderName::new_from_ascii_str("Date"), rfc5322_date(now_ms, offset_s)))
+        .keep_bcc();
+    if let Some(r) = revision.filter(|r| !r.is_empty() && r.len() <= 64 && r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) {
+        b = b.raw_header(HeaderValue::new(HeaderName::new_from_ascii_str(DRAFT_REVISION), r.to_owned()));
+    }
+    if let Some(id) = &d.parent_id {
+        let mut refs: Vec<&str> = vec![];
+        for r in d.refs.iter().map(String::as_str).chain(std::iter::once(bare_id(id)?)) {
+            if !refs.contains(&r) {
+                refs.push(r);
+            }
+        }
+        b = b.in_reply_to(format!("<{}>", bare_id(id)?)).references(
+            refs.iter().map(|s| format!("<{s}>")).collect::<Vec<_>>().join(" "),
+        );
+    }
+    let mut envelope = vec![];
+    // Round 13: a save to the account (a revision marker) keeps what was typed, as Gmail keeps a
+    // draft with "bea@" in To: a field with an address that doesn't parse goes as written, and a
+    // draft may have no recipient yet. A send stays strict.
+    let draft = revision.is_some();
+    for (i, v) in [&d.fields.to, &d.fields.cc, &d.fields.bcc]
+        .into_iter()
+        .enumerate()
+    {
+        if draft && v.iter().any(|s| s.parse::<Mailbox>().is_err()) {
+            let text = v.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+            if !text.is_empty() {
+                b = b.raw_header(HeaderValue::new(HeaderName::new_from_ascii_str(["To", "Cc", "Bcc"][i]), text));
+            }
+            continue;
+        }
+        for s in v {
+            let m = s.parse::<Mailbox>().ok()?;
+            let e = m.email.to_string();
+            if !envelope.iter().any(|a: &String| a.eq_ignore_ascii_case(&e)) {
+                envelope.push(e);
+            }
+            b = match i {
+                0 => b.to(m),
+                1 => b.cc(m),
+                _ => b.bcc(m),
+            };
+        }
+    }
+    if envelope.is_empty() {
+        if !draft {
+            return None;
+        }
+        // A draft's envelope is never used (it is uploaded, not sent): its sender, for lettre.
+        let me: lettre::Address = addr.parse().ok()?;
+        b = b.envelope(lettre::address::Envelope::new(Some(me.clone()), vec![me]).ok()?);
+    }
+    let text = SinglePart::plain(d.fields.body.clone());
+    let message = if files.is_empty() {
+        b.singlepart(text).ok()?
+    } else {
+        let mut mixed = MultiPart::mixed().singlepart(text);
+        for f in files {
+            let fname = safe_filename(&f.name);
+            let enc = if fname.is_ascii() && !fname.contains(['"', '\\']) {
+                fname.clone()
+            } else {
+                format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(fname.as_bytes()))
+            };
+            let rfc822 = f.mime.eq_ignore_ascii_case("message/rfc822")
+                && f.bytes.split(|c| *c == b'\n').all(|l| l.len() <= 998)
+                && !f.bytes.contains(&0);
+            let base = f.mime.split(';').next().unwrap_or("application/octet-stream").trim();
+            // Round 12: an iMIP part keeps its method (RFC 6047: "text/calendar; method=REPLY"
+            // is what makes a calendar apply an answer); every other parameter is dropped.
+            let method = if base.eq_ignore_ascii_case("text/calendar") {
+                f.mime.split(';').skip(1).find_map(|p| p.trim().strip_prefix("method=")).map(|m| m.trim().trim_matches('"')).filter(|m| !m.is_empty() && m.len() <= 16 && m.bytes().all(|b| b.is_ascii_alphabetic()))
+            } else {
+                None
+            };
+            let params = method.map(|m| format!("method={}; charset=UTF-8; ", m.to_ascii_uppercase())).unwrap_or_default();
+            let ctype = if rfc822 { "message/rfc822".to_string() } else { format!("{base}; {params}name=\"{enc}\"") };
+            let part = SinglePart::builder()
+                .header(ContentType::parse(&ctype).or_else(|_| ContentType::parse("application/octet-stream")).ok()?)
+                .header(ContentDisposition::attachment(&fname));
+            let part = if rfc822 {
+                // A forwarded message goes as it is (RFC 2046: never base64).
+                let enc8 = if f.bytes.is_ascii() { ContentTransferEncoding::SevenBit } else { ContentTransferEncoding::EightBit };
+                part.body(Body::dangerous_pre_encoded(f.bytes.clone(), enc8))
+            } else {
+                part.header(ContentTransferEncoding::Base64).body(Body::new_with_encoding(f.bytes.clone(), ContentTransferEncoding::Base64).ok()?)
+            };
+            mixed = mixed.singlepart(part);
+        }
+        b.multipart(mixed).ok()?
+    };
+    let raw = fold_addresses(message.formatted());
+    if raw.split(|b| *b == b'\n').any(|line| line.len() > 999) {
+        return None;
+    }
+    Some(Frozen { mid, raw, envelope })
+}
+/// Address headers (To, Cc, Bcc, Reply-To) folded at 78 octets (RFC 5322 2.1.1), between
+/// addresses: lettre writes them as one line however long.
+fn fold_addresses(raw: Vec<u8>) -> Vec<u8> {
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { return raw };
+    let Ok(head) = std::str::from_utf8(&raw[..end]) else { return raw };
+    // Logical lines: a line and its continuations.
+    let mut fields: Vec<String> = vec![];
+    for line in head.split("\r\n") {
+        match fields.last_mut() {
+            Some(last) if line.starts_with([' ', '\t']) => {
+                last.push_str("\r\n");
+                last.push_str(line);
+            }
+            _ => fields.push(line.to_owned()),
+        }
+    }
+    let mut out = String::with_capacity(head.len() + 64);
+    for f in fields {
+        let name = f.split(':').next().unwrap_or("").to_ascii_lowercase();
+        let long = f.split("\r\n").any(|l| l.len() > 78);
+        if long && matches!(name.as_str(), "to" | "cc" | "bcc" | "reply-to") {
+            let flat = f.replace("\r\n", "");
+            // Words split at spaces outside angle brackets (FWS may stand at any of them, a
+            // quoted display name's too, RFC 5322 3.2.4), refilled to 78 octets.
+            let (mut words, mut cur, mut angle) = (vec![], String::new(), false);
+            for c in flat.chars() {
+                match c {
+                    '<' => {
+                        angle = true;
+                        cur.push(c);
+                    }
+                    '>' => {
+                        angle = false;
+                        cur.push(c);
+                    }
+                    ' ' if !angle => {
+                        if !cur.is_empty() {
+                            words.push(std::mem::take(&mut cur));
+                        }
+                    }
+                    _ => cur.push(c),
+                }
+            }
+            if !cur.is_empty() {
+                words.push(cur);
+            }
+            let mut line = String::new();
+            for w in words {
+                if line.is_empty() {
+                    line = w;
+                } else if line.len() + 1 + w.len() > 78 {
+                    out.push_str(&line);
+                    out.push_str("\r\n");
+                    line = format!(" {w}");
+                } else {
+                    line.push(' ');
+                    line.push_str(&w);
+                }
+            }
+            out.push_str(&line);
+        } else {
+            out.push_str(&f);
+        }
+        out.push_str("\r\n");
+    }
+    let mut v = out.into_bytes();
+    v.truncate(v.len() - 2);
+    v.extend_from_slice(&raw[end..]);
+    v
+}
+pub fn smtp_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let mut out = Vec::with_capacity(raw.len());
+    let mut skip = false;
+    for line in std::str::from_utf8(&raw[..end]).ok()?.split("\r\n") {
+        if !line.starts_with([' ', '\t']) {
+            skip = line
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("bcc:"))
+        }
+        if !skip {
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\r\n")
+        }
+    }
+    out.extend_from_slice(&raw[end + 2..]);
+    Some(out)
+}
+pub fn imap_thread(a: &str, mid: &str) -> String {
+    format!("{a}:t:{}", URL_SAFE_NO_PAD.encode(mid))
+}
+pub fn actor(v: &str) -> Option<(String, String)> {
+    let m = v.parse::<Mailbox>().ok()?;
+    let addr = m.email.to_string();
+    Some((m.name.unwrap_or_else(|| addr.clone()), addr))
+}
+
+/// Gmail snippets are escaped text, not HTML documents. Decode precisely one layer.
+pub fn gmail_snippet(value: &str) -> String {
+    html_escape::decode_html_entities(value)
+        .chars()
+        .take(512)
+        .collect()
+}
+
+impl Draft {
+    /// Legacy Fields.body is the complete wire text. Separation uses the recorded
+    /// boundary, not a search for a phrase in what the person typed.
+    pub fn authored_body(&self) -> &str {
+        if self.quote.is_empty() {
+            &self.fields.body
+        } else {
+            self.fields
+                .body
+                .strip_suffix(&self.quote)
+                .and_then(|s| s.strip_suffix("\n\n"))
+                .unwrap_or(&self.fields.body)
+        }
+    }
+    pub fn set_parts(&mut self, mut fields: Fields, quote: String) {
+        if !quote.is_empty() {
+            fields.body.push_str("\n\n");
+            fields.body.push_str(&quote)
+        }
+        self.quote = quote;
+        self.fields = fields;
+    }
+    pub fn import_legacy_quote(&mut self) {
+        self.quote.clear();
+        if self.mode == Mode::New {
+            return;
+        }
+        if let Some((_, tail)) = self.fields.body.rsplit_once("\n\n") {
+            let mut lines = tail.lines();
+            if lines
+                .next()
+                .and_then(|s| s.strip_suffix(" wrote:"))
+                .is_some_and(|a| actor(a).is_some())
+                && lines.clone().next().is_some()
+                && lines.all(|s| s.starts_with('>'))
+            {
+                self.quote = tail.to_owned()
+            }
+        }
+    }
+}
+
+/// RFC 2047 in practice: adjacent encoded words of the same charset are joined (their bytes,
+/// not their text) before decoding, so a character split across two words decodes whole
+/// ("=?utf-8?B?4o?= =?utf-8?B?KC?=" is one euro sign). Returns None when nothing needed joining.
+pub fn join_encoded_words(s: &str) -> Option<String> {
+    use base64::Engine;
+    struct Word<'a> {
+        start: usize,
+        end: usize,
+        charset: &'a str,
+        bytes: Vec<u8>,
+    }
+    fn parse_at(s: &str, i: usize) -> Option<Word<'_>> {
+        let rest = s.get(i..)?.strip_prefix("=?")?;
+        let q1 = rest.find('?')?;
+        let charset = &rest[..q1];
+        if charset.is_empty() || charset.len() > 40 || !charset.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.*:".contains(&b)) {
+            return None;
+        }
+        let rest2 = &rest[q1 + 1..];
+        let enc = rest2.get(..2)?;
+        let body = rest2.get(2..)?;
+        let close = body.find("?=")?;
+        let payload = &body[..close];
+        if payload.contains(char::is_whitespace) {
+            return None;
+        }
+        let bytes = match enc {
+            "B?" | "b?" => {
+                let clean: String = payload.chars().filter(|c| *c != '=').collect();
+                base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.as_bytes()).ok()?
+            }
+            "Q?" | "q?" => {
+                let p = payload.as_bytes();
+                let mut out = Vec::with_capacity(p.len());
+                let mut k = 0;
+                while k < p.len() {
+                    match p[k] {
+                        b'_' => out.push(b' '),
+                        b'=' if k + 2 < p.len() => {
+                            let h = std::str::from_utf8(&p[k + 1..k + 3]).ok().and_then(|v| u8::from_str_radix(v, 16).ok())?;
+                            out.push(h);
+                            k += 2;
+                        }
+                        c => out.push(c),
+                    }
+                    k += 1;
+                }
+                out
+            }
+            _ => return None,
+        };
+        let end = i + 2 + q1 + 1 + 2 + close + 2;
+        Some(Word { start: i, end, charset, bytes })
+    }
+    let mut words: Vec<Word<'_>> = vec![];
+    let mut i = 0;
+    while let Some(off) = s[i..].find("=?") {
+        let at = i + off;
+        match parse_at(s, at) {
+            Some(w) => {
+                i = w.end;
+                words.push(w);
+            }
+            None => i = at + 2,
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    let mut changed = false;
+    let mut n = 0;
+    while n < words.len() {
+        let mut m = n + 1;
+        while m < words.len()
+            && words[m].charset.eq_ignore_ascii_case(words[n].charset)
+            && s[words[m - 1].end..words[m].start].chars().all(char::is_whitespace)
+        {
+            m += 1;
+        }
+        if m - n >= 2 {
+            let bytes: Vec<u8> = words[n..m].iter().flat_map(|w| w.bytes.iter().copied()).collect();
+            out.push_str(&s[last..words[n].start]);
+            out.push_str(&format!("=?{}?B?{}?=", words[n].charset, base64::engine::general_purpose::STANDARD.encode(bytes)));
+            last = words[m - 1].end;
+            changed = true;
+        }
+        n = m;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&s[last..]);
+    Some(out)
+}
+

@@ -1,0 +1,268 @@
+//! What a person chose: a preset plus their changes to it, and the appearance. Stored as that,
+//! never as a resolved layout, so a preset that improves reaches everyone who didn't change it.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::views::{Density, PresetChanges, PresetId, ReaderPosition, View};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    /// Follows the system's light or dark setting.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        }
+    }
+
+    /// Whether to draw dark, given the system's setting.
+    pub fn dark(self, system_dark: bool) -> bool {
+        match self {
+            Appearance::System => system_dark,
+            Appearance::Light => false,
+            Appearance::Dark => true,
+        }
+    }
+}
+
+/// The colour that marks unread mail, keyboard focus and selected text. Each has its own tuning
+/// for light and dark in the client; `Ink` is the neutral one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    #[default]
+    Indigo,
+    Blue,
+    Teal,
+    Green,
+    Amber,
+    Vermilion,
+    Rose,
+    Violet,
+    Ink,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 9] =
+        [Accent::Indigo, Accent::Blue, Accent::Teal, Accent::Green, Accent::Amber, Accent::Vermilion, Accent::Rose, Accent::Violet, Accent::Ink];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Accent::Indigo => "Indigo",
+            Accent::Blue => "Blue",
+            Accent::Teal => "Teal",
+            Accent::Green => "Green",
+            Accent::Amber => "Amber",
+            Accent::Vermilion => "Vermilion",
+            Accent::Rose => "Rose",
+            Accent::Violet => "Violet",
+            Accent::Ink => "Ink",
+        }
+    }
+}
+
+/// How large everything is drawn: type, rows and controls together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextSize {
+    Smaller,
+    #[default]
+    Default,
+    Larger,
+    Largest,
+}
+
+impl TextSize {
+    pub const ALL: [TextSize; 4] = [TextSize::Smaller, TextSize::Default, TextSize::Larger, TextSize::Largest];
+
+    /// The scale, 1 at the default size.
+    pub fn scale(self) -> f32 {
+        match self {
+            TextSize::Smaller => 0.9,
+            TextSize::Default => 1.0,
+            TextSize::Larger => 1.1,
+            TextSize::Largest => 1.25,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TextSize::Smaller => "90%",
+            TextSize::Default => "100%",
+            TextSize::Larger => "110%",
+            TextSize::Largest => "125%",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default = "version")]
+    pub version: u32,
+    /// A layout no longer offered (Classic, List, Triage), saved by an earlier build, reads as
+    /// Column: nobody lands in a layout they can't choose or leave.
+    #[serde(default, deserialize_with = "offered_preset")]
+    pub preset: PresetId,
+    /// The person's changes, per preset; a preset they never changed has no entry.
+    #[serde(default)]
+    pub changes: BTreeMap<PresetId, PresetChanges>,
+    #[serde(default)]
+    pub appearance: Appearance,
+    #[serde(default)]
+    pub accent: Accent,
+    #[serde(default)]
+    pub text_size: TextSize,
+    /// The composer marks misspelled words (the system's checker); on unless turned off.
+    #[serde(default = "on")]
+    pub spellcheck: bool,
+    /// A signature per send-as address (lowercased), put under what's written.
+    #[serde(default)]
+    pub signatures: BTreeMap<String, Signature>,
+    /// Senders (addresses, lowercased) whose pictures show without asking.
+    #[serde(default)]
+    pub trusted_senders: std::collections::BTreeSet<String>,
+}
+
+/// A signature's text; the conventional "-- " line always goes above it. (A "dashes" field
+/// in settings saved by round 5 is ignored.)
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Signature {
+    #[serde(default)]
+    pub text: String,
+    /// Gmail's own signature for the address was offered as its starting text (once: an emptied
+    /// signature stays empty).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gmail_offered: bool,
+}
+
+impl Signature {
+    /// What goes under the person's words: a blank line, "-- ", the text. Empty with no text.
+    pub fn block(&self) -> String {
+        let t = self.text.trim_end();
+        if t.trim().is_empty() { String::new() } else { format!("\n\n-- \n{t}") }
+    }
+}
+
+fn on() -> bool {
+    true
+}
+
+fn offered_preset<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PresetId, D::Error> {
+    Ok(match PresetId::deserialize(d)? {
+        PresetId::Classic | PresetId::List | PresetId::Triage => PresetId::Column,
+        p => p,
+    })
+}
+
+fn version() -> u32 {
+    1
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            version: version(),
+            preset: PresetId::default(),
+            changes: BTreeMap::new(),
+            appearance: Appearance::default(),
+            accent: Accent::default(),
+            text_size: TextSize::default(),
+            spellcheck: true,
+            signatures: BTreeMap::new(),
+            trusted_senders: std::collections::BTreeSet::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// The signature for a send-as address, if it has one with text.
+    pub fn signature(&self, address: &str) -> Option<&Signature> {
+        self.signatures.get(&address.trim().to_lowercase()).filter(|s| !s.text.trim().is_empty())
+    }
+
+    /// Sets an address's signature; an empty one goes.
+    pub fn set_signature(&mut self, address: &str, s: Signature) {
+        let key = address.trim().to_lowercase();
+        if s == Signature::default() {
+            self.signatures.remove(&key);
+        } else {
+            self.signatures.insert(key, s);
+        }
+    }
+
+    pub fn view(&self) -> View {
+        View::resolve(self.preset, self.changes.get(&self.preset))
+    }
+
+    /// No changes to the current preset.
+    pub fn is_preset_default(&self) -> bool {
+        !self.changes.contains_key(&self.preset)
+    }
+
+    /// The appearance as it comes: following the system, with the default accent, text
+    /// size and the layout's own density.
+    pub fn is_appearance_default(&self) -> bool {
+        self.appearance == Appearance::default()
+            && self.accent == Accent::default()
+            && self.text_size == TextSize::default()
+            && self.changes.get(&self.preset).is_none_or(|c| c.density.is_none())
+    }
+
+    /// Puts the appearance back: mode, accent, text size, and the layout's density.
+    pub fn reset_appearance(&mut self) {
+        self.appearance = Appearance::default();
+        self.accent = Accent::default();
+        self.text_size = TextSize::default();
+        self.change(|c| c.density = None);
+    }
+
+    /// Changes the current preset, keeping only what differs from it so the diff stays minimal.
+    fn change(&mut self, f: impl FnOnce(&mut PresetChanges)) {
+        let spec = self.preset.spec();
+        let mut c = self.changes.get(&self.preset).copied().unwrap_or_default();
+        f(&mut c);
+        if c.density == Some(spec.density) {
+            c.density = None;
+        }
+        if c.reader == Some(spec.reader) || c.reader.is_some_and(|r| !spec.readers.contains(&r)) {
+            c.reader = None;
+        }
+        if c.navigator == Some(spec.navigator) {
+            c.navigator = None;
+        }
+        if c.is_empty() {
+            self.changes.remove(&self.preset);
+        } else {
+            self.changes.insert(self.preset, c);
+        }
+    }
+
+    pub fn set_density(&mut self, d: Density) {
+        self.change(|c| c.density = Some(d));
+    }
+
+    pub fn set_reader(&mut self, r: ReaderPosition) {
+        self.change(|c| c.reader = Some(r));
+    }
+
+    pub fn set_navigator(&mut self, on: bool) {
+        self.change(|c| c.navigator = Some(on));
+    }
+
+    pub fn reset_preset(&mut self) {
+        self.changes.remove(&self.preset);
+    }
+}

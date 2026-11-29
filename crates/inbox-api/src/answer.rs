@@ -1,0 +1,240 @@
+//! What the engine answers and says.
+use crate::*;
+use std::{path::PathBuf, time::Duration};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Delta {
+    pub visible_check: bool,
+    pub added: usize,
+    pub removed: usize,
+    pub flags: usize,
+    pub pages: usize,
+    pub labels: usize,
+    pub complete: bool,
+    pub max_commit_us: u64,
+    #[serde(skip)]
+    pub last_commit: Option<(std::time::Instant, Duration)>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Answer {
+    QuotaProbed(crate::provider::ProbeReport),
+    /// A whole-mailbox action: its op (undo with UndoMail) and how many conversations it covers.
+    Bulk {
+        op: i64,
+        conversations: usize,
+    },
+    Discovered(Discovery),
+    DiscoveredAccount {
+        discovery: Discovery,
+        google_clients: Vec<ClientFit>,
+    },
+    GoogleClients(Vec<GoogleClient>),
+    GoogleClientAdded(GoogleClient),
+    /// Round 11: snoozed conversations.
+    Snoozes(Vec<Snooze>),
+    /// Round 12: messages that could not be read.
+    Unreadable(Vec<UnreadableMessage>),
+    /// Round 12: a message's invitations.
+    Invitations(Vec<InvitationFacts>),
+    /// Round 13: CheckStep's result.
+    StepChecked(StepCheck),
+    /// Round 13: ProviderFacts's lines, (key, value), in order.
+    ProviderFacts(Vec<(String, String)>),
+    /// Round 11: how many things were done.
+    Count(usize),
+    GoogleClientChecked(GoogleClientCheck),
+    GoogleClientExists {
+        name: String,
+    },
+    GoogleClientInUse {
+        accounts: Vec<String>,
+    },
+    /// Round 13: SignInClients's answer: Google's clients, then Microsoft's registrations.
+    SignInClients(Vec<SignInClient>),
+    Summaries(Vec<Summary>),
+    /// (year, month 1-12, conversations), newest first.
+    MonthCounts(Vec<(i32, u8, usize)>),
+    /// FindInConversation's answer: the matching messages, oldest first.
+    ConversationMatches(Vec<MessageMatch>),
+    /// A label change made: undo it with UndoLabel(undo); the label's key.
+    Label {
+        undo: i64,
+        label: String,
+    },
+    /// Deleting the label would take it off `messages` messages in `conversations`
+    /// conversations, `only_here` of which would then be in no mailbox but All Mail.
+    LabelImpact {
+        conversations: usize,
+        messages: usize,
+        only_here: usize,
+    },
+    /// Files written (ExportMessages).
+    Files(Vec<PathBuf>),
+    /// A file on a draft, and the draft with its new revision.
+    Attached {
+        attachment: DraftAttachment,
+        #[serde(with = "crate::drafts")]
+        draft: Draft,
+    },
+    People(Vec<PersonHit>),
+    SendCheck {
+        sent: bool,
+        inbox: bool,
+        threads: bool,
+    },
+    #[serde(with = "crate::drafts")]
+    Draft(Draft),
+    DraftIds(Vec<String>),
+    DraftRows(Vec<DraftRow>),
+    Attachment(AttachmentFile),
+    Arrivals(ArrivalPage),
+    ImageSenders(Vec<ImageSender>),
+    Submission(Outgoing),
+    OutgoingList(Vec<Outgoing>),
+    GoogleStar {
+        local: bool,
+        server: bool,
+    },
+    MailReceipt(Vec<MailReceipt>),
+    ActionSummary(ActionSummary),
+    BulkParts(Vec<BulkPart>),
+    /// (address lowercased, messages in Sent from it), most first; addresses not used are
+    /// left out (0).
+    SentCounts(Vec<(String, usize)>),
+    Prepared(TestedImap),
+    Directory(DirectoryPage),
+    View(ListPage),
+    StackMembers {
+        total: usize,
+        members: Vec<Summary>,
+    },
+    Search(Vec<Summary>),
+    SearchPage(SearchPage),
+    /// Round 13: SearchServer's answer.
+    ServerSearch(ServerSearch),
+    Located(Key),
+    Reader(ReaderPage),
+    Opened {
+        reader: ReaderPage,
+        undo: Option<i64>,
+    },
+    Action(i64),
+    NoChange,
+    Connected,
+    /// Added (or signed in again), but the change permission was unticked on Google's page:
+    /// the account reads only (write_rights.upgrade). Not a failure.
+    ConnectedReadOnly,
+    /// A new Google account's sign-in came back as `address`, not the `asked` address the
+    /// person typed: nothing is kept yet. Say "You signed in as X, not Y" with Keep
+    /// (KeepSignIn { request }) and Sign in again (CancelGoogle { request }, then a new Add).
+    /// Held ten minutes. Round 12: also when signing an existing account in again came back as
+    /// another Google account (`asked` is the account's own address): nothing changed, and
+    /// there is no Keep (KeepSignIn answers Stale); only Sign in again.
+    SignedInAs {
+        request: u64,
+        address: String,
+        asked: String,
+    },
+    RedirectReceived,
+    Probed {
+        boxes: std::collections::BTreeMap<String, usize>,
+        members: usize,
+        unread: usize,
+        starred: usize,
+    },
+    Removed,
+    Hydrated,
+    #[serde(with = "crate::bytes::opt")]
+    Body(Option<Vec<u8>>),
+    RichBody(Option<HtmlBody>),
+    /// ListChanges: None when `since` is older than the feed keeps (about 2,000 revisions) or
+    /// the changes don't fit `limit`: reload the list.
+    Changes(Option<ChangeFeed>),
+    /// The page and, per message asked (in page order), its formatted body as RichBody gives it.
+    ReaderWithBodies {
+        page: ReaderPage,
+        bodies: Vec<(String, Option<HtmlBody>)>,
+    },
+    Synced(Delta),
+    Configured,
+    Undone,
+    /// Mesh's answer.
+    Mesh(crate::mesh::MeshView),
+    /// OpenCode's answer: how it stands, and what it offers.
+    OpenCode(OpenCode),
+}
+/// How this Mac's OpenCode connection stands, for Settings › OpenCode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenCode {
+    /// Sorting new mail now.
+    pub on: bool,
+    /// The model new mail is sorted with (the server's own id and name).
+    pub model: Option<OpenCodeModel>,
+    /// The models the server offers for a decision, in its order.
+    pub models: Vec<OpenCodeModel>,
+    /// The server's address, when it isn't this Mac's own (typed in Settings).
+    pub address: Option<String>,
+    /// This Mac's OpenCode isn't running: its registration can't be read.
+    pub absent: bool,
+    /// Why connecting was refused, when it was.
+    pub problem: Option<OpenCodeProblem>,
+    /// The free tier is spent until this UTC ms (the server's Retry-After).
+    pub resumes_at_ms: Option<i64>,
+}
+/// One model an OpenCode server offers for a decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCodeModel {
+    pub provider: String,
+    pub id: String,
+    /// The name the server gives it; its id when it gives none.
+    pub name: String,
+}
+/// Why an OpenCode server wasn't connected to (the app's words are its own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpenCodeProblem {
+    /// It refused the password.
+    Password,
+    /// That address isn't an OpenCode server.
+    Address,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Notice {
+    Changed {
+        revision: u64,
+        accounts: Vec<String>,
+        threads: Vec<Key>,
+        directory: bool,
+        list: bool,
+        reader: bool,
+        whole_account: bool,
+    },
+    Account {
+        account: String,
+        state: SyncState,
+        delta: Delta,
+    },
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant, reason = "public: boxing a variant would change the app's API; values are moved, not stored")]
+pub enum Event {
+    Authorization(Authorization),
+    Ready,
+    StartupFailed(Fault),
+    Stopped,
+    Reply {
+        id: u64,
+        result: Result<Answer, Fault>,
+    },
+    Notice(Notice),
+    RefreshRequired {
+        missed: u64,
+    },
+    /// The client is on another server now (inbox-client only): its cursors, revisions and op ids
+    /// were `from`'s. Read again what is shown.
+    Moved {
+        from: Option<String>,
+        to: String,
+    },
+}

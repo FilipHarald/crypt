@@ -1,0 +1,1589 @@
+//! The composer's view: one writing area for a reply, reply all, forward or new message. At the
+//! foot of a conversation the reply box grows into it; a new message gets a page of its own
+//! where the layout shows a conversation. Recipients are quiet tokens (an incomplete address in
+//! the danger red), completed from people seen in conversations; Cc and Bcc wait until asked
+//! for; the subject is a field for new messages and forwards and a quiet line for replies; the
+//! quoted original folds behind one control. Messages on their way show at the conversation's
+//! end as the person's own: held, sent, or not sure, with what to do.
+
+use rune::{El, Key as RKey, KeyEvent, LiveRegion, Tx, col, el, icon, row, text};
+use rune_kit::Kit;
+
+use crate::compose::{Composer, Field, Mode, Outgoing, SendState, address_of, valid};
+
+use crate::host::Host;
+use crate::layout::ReaderLook;
+use crate::mail::{Event, Mail};
+use crate::icons;
+use crate::parts::keycap;
+use crate::theme::{self, measured, ty, weight};
+
+/// The body's field key, which takes focus when the composer opens.
+pub const BODY_KEY: &str = "compose-body";
+/// The writing area with its buttons, scrolled into sight as it opens.
+pub const AREA_KEY: &str = "composer";
+/// The new message's page scroll.
+pub const SCROLL_KEY: &str = "compose-scroll";
+/// An empty mark at the composer's very end (under Send).
+pub const END_KEY: &str = "compose-end";
+/// The caret's place (`theme::frame::caret`).
+pub const CARET_KEY: &str = "compose-caret";
+/// The fields' labels' column, and a field row's height.
+const LABEL_W: f32 = 48.0;
+const ROW: f32 = 36.0;
+/// A header row's height in a short window.
+const ROW_SHORT: f32 = 34.0;
+/// Below this height (the pane's, in the view's points, so a larger text size counts) the
+/// composer is short (73): its header rows are tighter, From sits on To's line, its files
+/// are one line beside Send, so at least four lines of the message show above the foot.
+const SHORT_H: f32 = 500.0;
+
+/// Whether the window is too short for the composer's full header (73), as last laid out. The
+/// view reads the layout; key handlers (outside the view) read what the view last saw.
+pub fn short() -> bool {
+    use std::sync::atomic::Ordering;
+    match rune::memo::layout_size("reader-pane") {
+        Some([_, h]) if h > 0.0 => {
+            let short = h < SHORT_H;
+            SHORT_SEEN.store(short, Ordering::Relaxed);
+            short
+        }
+        _ => SHORT_SEEN.load(Ordering::Relaxed),
+    }
+}
+
+static SHORT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn row_h() -> f32 {
+    if short() { ROW_SHORT } else { ROW }
+}
+
+/// Under a full page's Send.
+const FOOT: f32 = 12.0;
+/// [`FOOT`], clear of a phone's home indicator.
+fn foot() -> f32 {
+    FOOT + theme::frame::safe()[2]
+}
+
+/// The height a full page's message has, from the band to the page's foot.
+fn page_room(mail: &Mail) -> f32 {
+    (theme::frame::body() - crate::layout::Layout::Column.reader().top - foot() - crate::parts::notice::room(mail)).max(0.0)
+}
+
+/// The subject heads the message, as it heads the conversation once it's sent.
+const SUBJECT: rune::TextStyle = rune::TextStyle::new(20.0, 600.0).lh(27.0);
+
+/// Every field the composer has, for moving the keyboard among them.
+const FIELDS: [Field; 6] = [Field::To, Field::Cc, Field::Bcc, Field::Subject, Field::Body, Field::Quote];
+
+/// A recipient field's name, as its row and keys use it.
+fn field_name(f: Field) -> &'static str {
+    match f {
+        Field::To => "To",
+        Field::Cc => "Cc",
+        Field::Bcc => "Bcc",
+        Field::Subject => "subject",
+        Field::Body | Field::Quote => "body",
+    }
+}
+
+/// The key path that scrolls a field's row into sight.
+pub fn field_key(f: Field) -> String {
+    match f {
+        Field::To | Field::Cc | Field::Bcc => {
+            let name = field_name(f);
+            format!("compose-fields/compose-{name}-slot/compose-{name}")
+        }
+        Field::Body | Field::Quote => AREA_KEY.to_owned(),
+        f => format!("compose-fields/compose-{}", field_name(f)),
+    }
+}
+
+/// The keyboard to `f` alone.
+fn focus_field<S: Host>(s: &mut S, f: Field) {
+    for g in FIELDS {
+        s.compose_edit(g).focused = g == f;
+    }
+}
+
+/// Cc and Bcc shown (as on their own when a reply has them), and the keyboard in one of them.
+pub fn show_cc<S: Host>(s: &mut S, f: Field, tx: &mut Tx) {
+    if !s.composer().draft.as_ref().is_some_and(|d| d.fields.show_cc) {
+        s.compose_toggle(true);
+    } else if f == Field::Bcc && !s.composer().draft.as_ref().is_some_and(bcc_shown) {
+        s.compose_show_bcc();
+    }
+    focus_field(s, f);
+    tx.scroll_into_view(AREA_KEY);
+}
+
+fn keys<S: Host>(f: Field) -> impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static {
+    move |s: &mut S, k: &KeyEvent, tx: &mut Tx| {
+        // A composition open (Japanese, Chinese, Korean, a dead key): every key is the input
+        // method's (Space converts, digits pick a candidate, arrows walk them). None commits a
+        // token, takes a suggestion, sends, closes, moves on or types beside it; the input method's
+        // own events change the composition.
+        if s.compose_edit(f).is_composing() {
+            return true;
+        }
+        // C, R, A or F held, or pressed twice, opened this: its letter doesn't land here. A held
+        // ⌘↩ sends once and a held Escape closes once (4B2).
+        if s.opener_blocks(k, tx) || (tx.key_repeat() && (k.key == RKey::Escape || (k.key == RKey::Enter && k.mods.cmd))) {
+            return true;
+        }
+        if is_attach(k) {
+            attach_dialog(s, tx);
+            return true;
+        }
+        // ⌥⌘F: From's list, the keys on the address it goes from (letters then find another).
+        if k.is_command('f') && k.mods.alt && !k.mods.shift {
+            if s.composer().draft.as_ref().is_some_and(|d| crate::compose::senders(s.mail().directory(), d, None).len() > 1) {
+                if s.composer().from_open {
+                    let at = s.composer().draft.as_ref().map(|d| d.fields.from.clone()).unwrap_or_default();
+                    move_keys(s, tx, format!("compose-from-{at}"));
+                } else {
+                    toggle_from(s, tx);
+                }
+            }
+            return true;
+        }
+        // ⌥⌘↩: Send later's choices, the keys in its time field.
+        if k.key == RKey::Enter && k.mods.cmd && k.mods.alt {
+            open_later(s, tx);
+            return true;
+        }
+        if k.key == RKey::Enter && k.mods.cmd {
+            let done = k.mods.shift && matches!(s.mail().reply(), crate::mail::Reply::Open { .. });
+            s.send(if done { Event::SendAndDone } else { Event::SendMessage }, tx);
+            return true;
+        }
+        // Shift-Tab from To, the first stop, goes round to the last (`cycle`).
+        if f == Field::To && k.key == RKey::Tab && k.mods.shift && !k.mods.cmd && !k.mods.alt {
+            s.compose_edit(Field::To).focused = false;
+            move_keys(s, tx, LAST_STOP.to_owned());
+            return true;
+        }
+        // Mail's keys for the copy fields: ⌥⌘C (or ⇧⌘C) for Cc, ⌥⌘B (or ⇧⌘B) for Bcc.
+        if (k.mods.alt || k.mods.shift) && (k.is_command('c') || k.is_command('b')) {
+            show_cc(s, if k.is_command('c') { Field::Cc } else { Field::Bcc }, tx);
+            return true;
+        }
+        if Field::RECIPIENTS.contains(&f) {
+            let edit = s.composer().edit_ref(f);
+            let at_start = edit.anchor == 0 && edit.focus == 0;
+            let n = s.composer().tokens(f).len();
+            // Into the tokens: Left at the start, or Backspace with nothing typed, selects the
+            // last one (a second Backspace removes it, as in Mail).
+            if n > 0 && at_start && !k.mods.cmd && !k.mods.alt && !k.mods.shift && matches!(k.key, RKey::Left | RKey::Backspace) {
+                s.compose_edit(f).focused = false;
+                move_keys(s, tx, token_key(f, n - 1));
+                return true;
+            }
+        }
+        if Field::RECIPIENTS.contains(&f) {
+            // Through the suggestions: up and down, Tab or Enter takes one, Escape puts them away.
+            match k.key {
+                RKey::Down | RKey::Up if s.compose_suggest(f, if k.key == RKey::Down { 1 } else { -1 }) => return true,
+                RKey::Tab if !k.mods.shift && s.compose_accept(f) => return true,
+                // Nothing suggested: what's typed becomes a token (red when it isn't an
+                // address) as Tab moves on, rather than staying plain text until Send.
+                RKey::Tab if !k.mods.shift => s.compose_enter(f),
+                RKey::Escape if s.compose_suggest(f, 0) => {
+                    s.compose_hide_people();
+                    return true;
+                }
+                _ => {}
+            }
+            if k.key == RKey::Enter {
+                s.compose_enter(f);
+                return true;
+            }
+        }
+        // Into the message from the header's last field in a short window (73, as in `cycle`).
+        if k.key == RKey::Tab && !k.mods.shift && !k.mods.cmd && !k.mods.alt && short() && last_header_stop(s).is_some_and(|last| last == format!("compose-field-{}", field_name(f))) {
+            into_message(s, tx);
+            return true;
+        }
+        if k.key == RKey::Escape {
+            // The innermost thing first: an open From list closes alone.
+            if s.composer().from_open {
+                s.compose_from_open();
+                return true;
+            }
+            s.send(Event::CloseReply, tx);
+            return true;
+        }
+        false
+    }
+}
+
+/// Tab and Shift-Tab go round the composer while it's open (To … Discard and round again), so
+/// the keys never slip out of it unnoticed onto the list or the reader: they leave by Escape, a
+/// click elsewhere, or a command that says so. On the composer's container, so it sees Tab
+/// before focus navigation wherever the keys are inside it.
+fn cycle<S: Host>(s: &mut S, k: &KeyEvent, tx: &mut Tx) -> bool {
+    if is_attach(k) {
+        attach_dialog(s, tx);
+        return true;
+    }
+    // Space or Return in the moment letters typed on a control are moving the keys to the
+    // message (focus lands next frame): part of the typing, never a press of the button.
+    let space = matches!(&k.key, RKey::Text(t) if t == " ");
+    if (space || k.key == RKey::Enter) && !k.mods.cmd && !k.mods.ctrl && !k.mods.alt && s.composer().typed && s.composer().moving.is_some() {
+        let end = s.composer().words_end();
+        let e = s.compose_edit(Field::Body);
+        e.focused = true;
+        e.set_selection(end, end);
+        e.insert(if k.key == RKey::Enter { "\n" } else { " " });
+        s.compose_edited(Field::Body, tx);
+        return true;
+    }
+    if k.key != RKey::Tab || k.mods.cmd || k.mods.ctrl || k.mods.alt {
+        return false;
+    }
+    match (tx.focused(), k.mods.shift) {
+        (Some(LAST_STOP), false) => {
+            focus_field(s, Field::To);
+            tx.scroll_into_view(AREA_KEY);
+            true
+        }
+        // To, or one of its recipients (they come before it): the first stops.
+        (Some(key), true) if key == "compose-field-To" || key.starts_with("compose-To-token-") => {
+            s.compose_edit(Field::To).focused = false;
+            move_keys(s, tx, LAST_STOP.to_owned());
+            true
+        }
+        // Into the message from the last header stop in a short window: the composer's end comes
+        // into view, so the message shows its first lines above the foot, the header rows
+        // scrolled above (73). Focus moves on as usual.
+        (Some(key), false) if short() && last_header_stop(s).is_some_and(|last| key == last) => {
+            into_message(s, tx);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The untouched signature at the message's end, in `tone`.
+fn signature_tone(body: &str, signature: &str, tone: rune::Color) -> Vec<rune::Span> {
+    if signature.trim().is_empty() || !body.ends_with(signature) {
+        return Vec::new();
+    }
+    vec![rune::Span::new(body.len() - signature.len(), body.len()).color(tone)]
+}
+
+/// The keys into the message, its first lines in view above the foot (a handler's scroll only
+/// counts when it takes the key, so Tab is taken here rather than left to focus navigation).
+fn into_message<S: Host>(s: &mut S, tx: &mut Tx) {
+    focus_field(s, Field::Body);
+    tx.scroll_into_view(END_KEY);
+}
+
+/// Bcc has a row: asked for, or someone in it.
+fn bcc_shown(d: &crate::compose::Draft) -> bool {
+    d.fields.show_bcc || !d.fields.bcc.is_empty()
+}
+
+/// The header's last Tab stop, the one before the message: Subject, else From when there's a
+/// choice, else the last address field shown.
+fn last_header_stop<S: Host>(s: &S) -> Option<&'static str> {
+    let d = s.composer().draft.as_ref()?;
+    Some(if matches!(d.mode, Mode::New | Mode::Forward) {
+        "compose-field-subject"
+    } else if short() && d.fields.show_cc {
+        // Short: From rides on To's line (95), so Bcc (or Cc alone) is the last row.
+        if bcc_shown(d) { "compose-field-Bcc" } else { "compose-field-Cc" }
+    } else if crate::compose::senders(s.mail().directory(), d, None).len() > 1 {
+        "compose-from-pick"
+    } else if d.fields.show_cc {
+        if bcc_shown(d) { "compose-field-Bcc" } else { "compose-field-Cc" }
+    } else {
+        "compose-field-To"
+    })
+}
+
+/// The composer's last Tab stop (after Send and Discard): Tab there goes round to To.
+const LAST_STOP: &str = "compose-attach";
+
+/// Opens or closes the From list; open, the keys go to the chosen address in it.
+fn toggle_from<S: Host>(s: &mut S, tx: &mut Tx) {
+    s.compose_from_open();
+    if s.composer().from_open {
+        let at = s.composer().draft.as_ref().map(|d| d.fields.from.clone()).unwrap_or_default();
+        move_keys(s, tx, format!("compose-from-{at}"));
+    }
+}
+
+/// Moves the keys to a composer control, keeping them the composer's until focus lands there.
+fn move_keys<S: Host>(s: &mut S, tx: &mut Tx, key: String) {
+    s.compose_moving(tx.clock());
+    tx.focus(key, true);
+}
+
+fn token_key(f: Field, n: usize) -> String {
+    format!("compose-{}-token-{n}", field_name(f))
+}
+
+/// Whether the element keyed `key` is inside the composer: every control the composer draws is
+/// keyed "compose-…", so the app's key dispatch (`app::holder`) can tell from the focused key
+/// alone that the keys are the composer's, never the list's or the reader's.
+pub fn holds(key: &str) -> bool {
+    key.starts_with("compose-")
+}
+
+/// Whether `key` is one of the composer's text fields (they type their own keys).
+pub fn is_field(key: &str) -> bool {
+    key.starts_with("compose-field-") || key == BODY_KEY || key == "compose-quote" || key == LATER_FIELD
+}
+
+/// The field a letter typed on a composer control belongs in: a token's own field, Cc after
+/// "Cc Bcc", the field a suggestion is for; none for Send, Discard, the quote control and the
+/// From menu (there it's dropped, never taken as a command).
+pub fn field_near(key: &str) -> Option<Field> {
+    if key == "compose-show-cc" {
+        return Some(Field::Cc);
+    }
+    // The From button, closed: what's typed is the subject (the message in a reply).
+    if key == "compose-from-pick" {
+        return Some(Field::Subject);
+    }
+    for f in Field::RECIPIENTS {
+        let n = field_name(f);
+        if key.starts_with(&format!("compose-{n}-token-")) || key.starts_with(&format!("compose-{n}-person-")) {
+            return Some(f);
+        }
+    }
+    // Any other control (Send, Discard, Attach, the quote control, a file's ×): the message. A
+    // person typing there meant to be writing; their letters, and the space after them, never
+    // press a button. (The From list's choices take their letters as type-ahead first.)
+    if holds(key) && !is_field(key) && !key.starts_with("compose-from-") {
+        return Some(Field::Body);
+    }
+    None
+}
+
+/// Keys on a selected token: Left and Right move among them (Right past the last, or Escape,
+/// back to typing), Backspace and Delete remove it, and typing goes on in the field.
+fn token_keys<S: Host>(f: Field, n: usize) -> impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static {
+    move |s: &mut S, k: &KeyEvent, tx: &mut Tx| {
+        let count = s.composer().tokens(f).len();
+        let to_field = |s: &mut S| focus_field(s, f);
+        match &k.key {
+            RKey::Left if n > 0 => move_keys(s, tx, token_key(f, n - 1)),
+            RKey::Left => {}
+            RKey::Right if n + 1 < count => move_keys(s, tx, token_key(f, n + 1)),
+            RKey::Right | RKey::Escape | RKey::Enter => to_field(s),
+            RKey::Backspace | RKey::Delete => {
+                s.compose_remove(f, n);
+                let left = count - 1;
+                let next = if k.key == RKey::Backspace { n.checked_sub(1) } else { (n < left).then_some(n) }.or((left > 0).then_some(0));
+                match next {
+                    Some(at) => move_keys(s, tx, token_key(f, at.min(left - 1))),
+                    None => to_field(s),
+                }
+                let who = s.composer().tokens(f).len();
+                tx.announce(format!("Removed. {who} left in {}", field_name(f)), LiveRegion::Polite);
+            }
+            RKey::Tab => return false,
+            RKey::Text(t) if !k.mods.cmd && !k.mods.ctrl => {
+                // Typing on a token goes on in the field, never to the list's letter keys.
+                let e = s.compose_edit(f);
+                let text = format!("{}{t}", e.text);
+                let end = text.len();
+                e.replace_text(text);
+                e.set_selection(end, end);
+                to_field(s);
+                s.compose_edited(f, tx);
+            }
+            _ if k.mods.cmd || k.mods.ctrl => return false,
+            // Nothing else reaches the window's single-letter keys from here.
+            _ => {}
+        }
+        true
+    }
+}
+
+fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, hint: Option<&str>, event: Event) -> El {
+    let i = theme::ink(k.dark);
+    let mut b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(34.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .child(text(label.to_owned()).font(if strong { ty::UI_MEDIUM } else { ty::UI }).color(if strong { i.text } else { i.muted }).a11y_hidden());
+    if strong {
+        b = b.fill(i.chip);
+    }
+    if let Some(h) = hint.filter(|_| !theme::frame::touch()) {
+        b = b.child(keycap::chip(k, h));
+    }
+    k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        s.send(event.clone(), tx)
+    })
+}
+
+/// Send: the one solid control, in the ink on the page (the page's colour on it), with its keys.
+fn send_button<S: Host>(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("compose-send")
+        .role("button")
+        .label("Send")
+        .help("Send")
+        .shortcut_hint(crate::words::send_key_hint())
+        .h(36.0)
+        .pl(18.0)
+        .pr(if theme::frame::touch() { 18.0 } else { 14.0 })
+        .gap(10.0)
+        .center_y()
+        .radius(9.0)
+        // The surface's one solid action, the same design in both themes (100): ink in light,
+        // a raised surface with full-ink words in dark (`Ink::primary`).
+        .fill(i.primary)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .child(text("Send").font(weight(ty::CONTROL, 600.0)).color(i.on_primary).a11y_hidden())
+        .children((!theme::frame::touch()).then(|| text(crate::words::send_key_hint()).font(ty::META).color(k.alpha(i.on_primary, 0.6)).a11y_hidden()))
+        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+            s.send(Event::SendMessage, tx)
+        });
+    k.interactive(b)
+}
+
+/// Send later's control beside Send: quiet, a word, ⌥⌘↩ too (round 15). Only for the
+/// account's drafts: the engine keeps a scheduled message; the demo has nowhere to.
+fn later_button<S: Host>(k: &Kit, open: bool) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key(LATER_KEY)
+        .role("button")
+        .label("Send later")
+        .help("Send later")
+        .shortcut_hint(crate::words::send_later_key_hint())
+        .expanded(open)
+        .h(34.0)
+        .px(10.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .child(text("Later").font(ty::UI).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+            if s.composer().later_open {
+                s.compose_later_open(false);
+            } else {
+                open_later(s, tx);
+            }
+        });
+    k.interactive(b)
+}
+
+const LATER_KEY: &str = "compose-later";
+const LATER_FIELD: &str = "compose-later-time";
+
+/// Send later's choices shown, the keys in its time field.
+fn open_later<S: Host>(s: &mut S, tx: &mut Tx) {
+    if !s.composer().draft.as_ref().is_some_and(|d| d.engine) {
+        return;
+    }
+    s.compose_later_open(true);
+    s.compose_moving(tx.clock());
+    tx.focus(LATER_FIELD.to_owned(), true);
+}
+
+/// Send later's choices, a short list over Send: the two mornings with their times, and a time
+/// typed in words ("friday 3pm", "dec 3"), which says when it read before Return sends it.
+/// One per line, so it fits a 640 pt window as it fits a wide one.
+fn later_row<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
+    let i = theme::ink(k.dark);
+    let clock = mail.clock();
+    let mut line = col().key("compose-later-choices").role("group").label("Send later").w_full().gap(2.0).ml(-10.0);
+    for (n, (label, at)) in crate::compose::later_choices(clock).into_iter().enumerate() {
+        let when = clock.when(at);
+        let b = row()
+            .key(format!("compose-later-{n}"))
+            .role("button")
+            .label(format!("{label}, {when}"))
+            .h(32.0)
+            .px(10.0)
+            .gap(12.0)
+            .max_w(360.0)
+            .center_y()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            .child(text(label).font(ty::UI).color(i.text).w(140.0).a11y_hidden())
+            .child(text(when).font(ty::UI).color(i.faint).truncate().shrink().a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SendLater(at), tx));
+        line = line.child(k.interactive(b));
+    }
+    let typed = clock.parse_when(&c.later.text);
+    let field = rune::text_input(&c.later, ty::ROW)
+        .key(LATER_FIELD)
+        .single_line()
+        .w_full()
+        .min_w(0.0)
+        .px(6.0)
+        .color(i.text)
+        .placeholder("Another time", i.faint)
+        .caret(i.text, k.selection())
+        .label("Send at")
+        .on_edit(|s: &mut S| s.compose_later())
+        .on_input_key(move |s: &mut S, k: &KeyEvent, tx: &mut Tx| {
+            match k.key {
+                RKey::Enter if !k.mods.cmd => {
+                    let at = s.mail().clock().parse_when(&s.composer().later.text);
+                    if let Some(at) = at {
+                        s.send(Event::SendLater(at), tx);
+                    } else if !s.composer().later.text.trim().is_empty() {
+                        s.compose_later_unread();
+                    }
+                    true
+                }
+                RKey::Escape => {
+                    s.compose_later_open(false);
+                    tx.focus(LATER_KEY.to_owned(), true);
+                    true
+                }
+                _ => false,
+            }
+        });
+    // What it read beside it, so Return is never a guess; nothing while it reads nothing.
+    let words = typed.map(|at| clock.when(at)).or_else(|| (c.later_unread.as_deref() == Some(c.later.text.as_str())).then(|| crate::words::not_a_time(c.later.text.trim())));
+    let read = words.map(|w| text(w.clone()).key("compose-later-read").font(ty::UI).color(i.faint).truncate().shrink().help(w.clone()).role("status").label(w));
+    line.child(row().h(32.0).px(10.0).gap(12.0).center_y().child(el().w(146.0).h(28.0).ml(-6.0).radius(7.0).border(1.0, i.rule).center_y().child(field)).children(read))
+}
+
+/// A field's row: its label in the margin, then what it holds.
+/// A field's row: its label (in the muted tone: a label read to act on) and its content. With
+/// a text field, a press anywhere on the row, the label included, puts the caret in it.
+fn field_row<S: Host>(k: &Kit, key: String, label: &str, field: Option<Field>, content: El) -> El {
+    let i = theme::ink(k.dark);
+    // The row only routes presses to its field: the field (named "To", "Subject") is what a
+    // screen reader meets, not an unnamed button around it.
+    let mut r = row().key(key).role("presentation").w_full().min_h(row_h()).gap(8.0).center_y().child(text(label.to_owned()).font(ty::UI).color(i.muted).w(LABEL_W).min_w(LABEL_W).a11y_hidden()).child(content);
+    if let Some(f) = field {
+        r = r.cursor(rune::Cursor::Text).on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+            s.compose_edit(f).focused = true;
+            s.compose_hide_people();
+        });
+    }
+    r
+}
+
+/// A recipient row: as `field_row`, but the label and what trails (From, Cc Bcc) sit on the
+/// first line of tokens, so a list that wraps (a long address beside From at 640 wide, 6R6)
+/// reads from its label, not from between its lines. A line of tokens is 28 pt with its padding
+/// (`recipients`), 2 pt short of the row: one line sits exactly where a centred one did.
+fn recipient_row<S: Host>(k: &Kit, key: String, label: &str, f: Field, content: El, trailing: Option<El>) -> El {
+    let i = theme::ink(k.dark);
+    let h = row_h();
+    let mut r = row()
+        .key(key)
+        .role("presentation")
+        .w_full()
+        .min_h(h)
+        .gap(8.0)
+        .items_start()
+        .child(row().h(h).w(LABEL_W).min_w(LABEL_W).center_y().child(text(label.to_owned()).font(ty::UI).color(i.muted)).a11y_hidden())
+        .child(content.mt(2.0))
+        .children(trailing.map(|t| row().h(h).center_y().child(t)));
+    r = r.cursor(rune::Cursor::Text).on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+        s.compose_edit(f).focused = true;
+        s.compose_hide_people();
+    });
+    r
+}
+
+/// A recipient field: its tokens, then what's being typed, and floating under it the people
+/// that match.
+fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str, trailing: Option<El>) -> El {
+    let i = theme::ink(k.dark);
+    let mut line = row().key(format!("compose-{label}-line")).grow(1.0).min_w(0.0).py(2.0).gap(6.0).center_y().flex_wrap();
+    let count = c.tokens(f).len();
+    // A name and the caret after it fit one line, as last laid out.
+    let room = rune::memo::layout_size(&format!("compose-{label}-line")).map_or(320.0, |[w, _]| (w - 20.0).clamp(120.0, 320.0));
+    for (n, t) in c.tokens(f).iter().enumerate() {
+        let ok = valid(address_of(t));
+        // A person by name, the address in the tooltip; an incomplete address in the danger red,
+        // marked as soon as it's a token and said why, never stopping the typing.
+        let shown = match crate::compose::display_name(t) {
+            Some(name) if ok => name,
+            _ if ok => address_of(t).to_owned(),
+            _ => t.clone(),
+        };
+        let spoken = if shown == address_of(t) { shown.clone() } else { format!("{shown}, {}", address_of(t)) };
+        let tok = row()
+            .key(token_key(f, n))
+            .role("button")
+            .label(spoken)
+            .description(if ok { "Delete removes it".to_owned() } else { "Not a complete address. Delete removes it".to_owned() })
+            .invalid(!ok)
+            .position_in_set(n + 1, count)
+            .focusable(true)
+            .tab_index(-1)
+            .focus_ring(2.0, 1.0, i.accent)
+            .on_key(token_keys::<S>(f, n))
+            .help(address_of(t).to_owned())
+            // A name in the line; its fill and its mark come under the pointer or the keys.
+            .h(28.0)
+            .pl(8.0)
+            .ml(-8.0)
+            .gap(2.0)
+            .center_y()
+            .radius(7.0)
+            .fill(if ok { rune::Color::TRANSPARENT } else { k.alpha(k.c.danger.icon, 0.12) })
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            // However long (a 10,000-character paste), a token stays inside the composer (4N6).
+            .max_w(room)
+            // And inside its line: a long one beside From at 640 wide shrinks, its words cut short
+            // (whole in the tooltip and to VoiceOver), never running under "from".
+            .min_w(0.0)
+            .shrink()
+            .child(text(shown).font(ty::ROW).color(if ok { i.text } else { k.c.danger.fg }).truncate().shrink().min_w(0.0).a11y_hidden())
+            .child(row().size(20.0, 20.0).center().child(icon(&icons::CLOSE, 11.0).color(i.muted)).group_opacity(0.0, 1.0).a11y_hidden())
+            .on_press_tx(move |s: &mut S, _tx: &mut Tx| s.compose_remove(f, n));
+        line = line.child(k.interactive(tok));
+    }
+    // Why the field can't be sent as it is: Send's reason when it named this field, else the
+    // first token that isn't an address.
+    let note = match &c.note {
+        Some((nf, why)) if *nf == f => Some(why.clone()),
+        _ => c.incomplete(f).first().map(|t| crate::words::not_an_address(&crate::compose::shortened(address_of(t)))),
+    };
+    // None while an overlay (⌘K, Settings, a drawer) is open over the composer: the list paints
+    // above the whole window, so it would sit over the overlay.
+    let found = if *mail.overlay() == crate::mail::Overlay::None { c.suggestions(f, mail.people()) } else { Vec::new() };
+    let at = c.pick_at.min(found.len().saturating_sub(1));
+    let edit = c.edit_ref(f);
+    let mut input = rune::text_input(edit, ty::ROW)
+        .key(format!("compose-field-{label}"))
+        .single_line()
+        .py(5.5)
+        .grow(1.0)
+        // Short (6R6): room for a token, From and Cc Bcc on one line at 640 wide, so the line
+        // doesn't wrap the token onto a line of its own above the field.
+        // With nothing typed after a recipient it needs only its caret, so an empty field never
+        // takes a line of its own.
+        .min_w(if edit.text.is_empty() && count > 0 { 8.0 } else if short() || theme::frame::phone() { 40.0 } else { 140.0 })
+        .color(i.text)
+        .caret(i.text, k.selection())
+        .label(label.to_owned())
+        .invalid(note.is_some())
+        .on_edit(move |s: &mut S| s.compose_edit(f))
+        .on_input_change(move |s: &mut S, tx: &mut Tx| s.compose_edited(f, tx))
+        .on_input_key(keys::<S>(f))
+        // A list pasted in any form becomes tokens at once.
+        .on_input_paste(move |s: &mut S, content: &rune::ClipboardContent, tx: &mut Tx| {
+            let text = content.text();
+            if text.trim().is_empty() {
+                return attachment_paste(s, content, tx);
+            }
+            s.compose_paste(f, text);
+            let n = s.composer().tokens(f).len();
+            tx.announce(format!("{n} in {}", field_name(f)), LiveRegion::Polite);
+            true
+        })
+        // A name typed in Arabic or Hebrew reads right to left as it's typed.
+        .dir_by_paragraph();
+    if note.is_some() {
+        input = input.described_by(format!("compose-note-{label}"));
+    }
+    // The active row's key names who it is, as the row's own key does: as a filter moves people
+    // between places, the field still points at the same person's row.
+    if let Some((_, addr)) = found.get(at) {
+        input = input.active_descendant(format!("compose-{label}-person-{addr}")).expanded(true);
+    }
+    line = line.child(input);
+    let row_ = recipient_row::<S>(k, format!("compose-{label}"), label, f, line, trailing);
+    let note = note.map(|why| row().key(format!("compose-note-{label}")).w_full().pl(LABEL_W + 8.0).pr(8.0).pb(8.0).child(text(why).font(ty::UI).color(k.c.danger.fg).wrap().w_full().min_w(0.0)));
+    // The row and its note in a slot keyed by the field, so the row keeps one path in the tree
+    // (`field_key`) whether a note or the people show under it: it never unmounts under the caret.
+    let slot = col().key(format!("compose-{label}-slot")).w_full().child(row_).children(note);
+    if found.is_empty() {
+        return slot;
+    }
+    // The people that match, floating under the field: the highlighted one is what Tab or Enter
+    // takes. A screen reader hears how many as the list comes.
+    // Out of the rows' flow, so the fields, the message and Send below never move as it comes and
+    // goes; painted over them and taking the press first where it covers them.
+    // A press on a row keeps the keys in the field (the list shows only while it has them), so
+    // the press lands on the row and picks it.
+    // Its top is the field's slot as laid out (the row, its wrapped tokens and its note), so it
+    // sits under the last thing the field shows.
+    let top = rune::memo::layout_size(&format!("compose-{label}-slot")).map_or(row_h(), |[_, h]| h);
+    let mut list = col()
+        .key(format!("people-{label}"))
+        .role("listbox")
+        .label(format!("{} suggestions", found.len()))
+        .pin(Some(LABEL_W + 8.0), Some(top), Some(0.0), None)
+        .padding(4.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .preserve_focus_on_press(true)
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .raise();
+    list = k.elevate(list, &k.elevation.overlay);
+    list = list.child(el().key(format!("people-{label}-count")).w(0.0).h(0.0).role("status").label(crate::words::plural(found.len(), "{n} suggestion. Up and Down choose, Tab adds", "{n} suggestions. Up and Down choose, Tab adds")).live_region(LiveRegion::Polite));
+    for (n, p) in found.iter().enumerate() {
+        let token = Composer::token_of(p);
+        let on = n == at;
+        let (name, addr) = p;
+        let named = !name.trim().is_empty() && name != addr;
+        let pick = row()
+            .key(format!("compose-{label}-person-{addr}"))
+            .role("option")
+            .label(if named { format!("{name}, {addr}") } else { addr.clone() })
+            .position_in_set(n + 1, found.len())
+            .checked(on)
+            .h(36.0)
+            .px(10.0)
+            .gap(12.0)
+            .center_y()
+            .radius(8.0)
+            .fill(if on { i.selection } else { rune::Color::TRANSPARENT })
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            .children(named.then(|| text(name.clone()).font(weight(ty::ROW, 520.0)).color(i.text).a11y_hidden()))
+            .child(text(addr.clone()).font(ty::UI).color(i.muted).truncate().shrink().a11y_hidden())
+            .on_press_tx(move |s: &mut S, _tx: &mut Tx| s.compose_pick(f, token.clone()));
+        list = list.child(k.interactive(pick));
+    }
+    slot.child(list)
+}
+
+/// The writing area: the fields in quiet rows, then the message in the reading type at the
+/// reading measure, growing with the text from \`min_lines\`, then Send.
+pub fn area<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook) -> El {
+    area_sized::<S>(k, mail, c, look, 6)
+}
+
+fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min_lines: usize) -> El {
+    let i = theme::ink(k.dark);
+    let Some(d) = &c.draft else { return el() };
+    let f = &d.fields;
+    // Between the fields, and between them and the message, there's only space.
+    let rule = || el().h(0.0).a11y_hidden();
+    let more = (!f.show_cc).then(|| {
+        // In the Tab order after To, with Mail's keys; it opens on Cc with the keyboard there.
+        let b = row()
+            .key("compose-show-cc")
+            .role("button")
+            .label("Add Cc and Bcc")
+            .help("Add Cc and Bcc")
+            .shortcut_hint(crate::words::cc_key_hint())
+            .h(28.0)
+            .px(8.0)
+            .mr(-8.0)
+            .center()
+            .radius(7.0)
+            // Out of the Tab order, as in Mail (Tab goes To, From, Subject, message): ⌥⌘C and
+            // ⌥⌘B reach the copy fields, and a screen reader still finds the button.
+            .tab_index(-1)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            .child(text("Cc Bcc").font(ty::UI).color(i.muted).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| show_cc(s, Field::Cc, tx));
+        k.interactive(b)
+    });
+    let short = short();
+    // From only when there's a choice: another send-as address, or another account.
+    // The account in view first in From's list (113).
+    let in_view = mail.directory().account_of(&mail.route().scope).map(|a| a.info.id.clone());
+    let senders = crate::compose::senders(mail.directory(), d, in_view.as_deref());
+    let mut pick = None;
+    if senders.len() > 1 {
+        let current = senders.iter().find(|(a, addr, _)| *a == d.account && addr.eq_ignore_ascii_case(&f.from)).map_or_else(|| f.from.clone(), |(_, _, l)| l.clone());
+        // On To's line in a short window, the address (its part before the @ when that's the
+        // person's only one), never a name cut short: "from Ryan…" can't say which (108).
+        let shown = if short && !f.from.is_empty() { crate::compose::sender_compact(mail.directory(), &f.from) } else if theme::frame::phone() && !f.from.is_empty() { f.from.clone() } else { current.clone() };
+        let button = row()
+            .key("compose-from-pick")
+            .role("button")
+            .label(format!("From {current}"))
+            .expanded(c.from_open)
+            .h(30.0)
+            .px(8.0)
+            .ml(-8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(7.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            // On To's line in a short window: "from" before it, and as wide as it can spare.
+            .children(short.then(|| text("from").font(ty::UI).color(i.muted).a11y_hidden()))
+            .child(text(shown).font(if short { ty::UI } else { ty::ROW }).color(i.text).truncate().shrink().a11y_hidden())
+            .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.faint).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| toggle_from(s, tx))
+            // Down or Up opens it too, as on a Mac pop-up button.
+            .on_key(|s: &mut S, k: &KeyEvent, tx: &mut Tx| {
+                if matches!(k.key, RKey::Down | RKey::Up) && !k.mods.cmd && !k.mods.alt && !k.mods.ctrl && !s.composer().from_open {
+                    toggle_from(s, tx);
+                    return true;
+                }
+                false
+            });
+        // Room for an address whole (108), and it gives way first when To's line is full.
+        pick = Some(if short { k.interactive(button.ml(0.0).max_w(220.0).min_w(0.0).shrink()) } else { k.interactive(button.min_w(0.0).shrink()) });
+    } else if !short && crate::compose::identities(mail.directory()).len() > 1 {
+        // Nothing to choose (a reply stays with its account, and this one has one address), but
+        // the person writes from several: which one this goes from, said plainly (round 12).
+        // Not in a short window: on To's line it pushed the address off the field's line and the
+        // header under the band at 640x440 (c640), and there's nothing to choose there.
+        let shown = if f.from.is_empty() { senders.first().map(|(_, a, _)| a.clone()).unwrap_or_default() } else { f.from.clone() };
+        let plain = row()
+            .key("compose-from-fixed")
+            .label(format!("From {shown}"))
+            .h(30.0)
+            .gap(6.0)
+            .center_y()
+            .min_w(0.0)
+            .shrink()
+            .children(short.then(|| text("from").font(ty::UI).color(i.muted).a11y_hidden()))
+            .child(text(shown).font(if short { ty::UI } else { ty::ROW }).color(i.muted).truncate().shrink().a11y_hidden());
+        pick = Some(plain);
+    }
+    // In a short window From sits at the end of To's line, always: on an empty Bcc row it read as
+    // a Bcc (95).
+    let (pick_inline, pick_row) = if short { (pick, None) } else { (None, pick) };
+    let trailing = |more: Option<El>, from: Option<El>| -> Option<El> {
+        match (more, from) {
+            (None, None) => None,
+            (more, from) => Some(row().gap(4.0).center_y().min_w(0.0).shrink().children(from).children(more)),
+        }
+    };
+    let mut fields = col().key("compose-fields").w_full();
+    if f.show_cc {
+        // Bcc on its own row once asked for (or holding someone); beside a Cc a reply all
+        // brought, a quiet "Bcc" at the end of Cc's row asks for it (out of the Tab order, as
+        // Cc Bcc is; ⌥⌘B too).
+        let bcc = bcc_shown(d);
+        let ask_bcc = (!bcc).then(|| {
+            let b = row()
+                .key("compose-show-bcc")
+                .role("button")
+                .label("Add Bcc")
+                .help("Add Bcc")
+                .shortcut_hint(crate::words::bcc_key_hint())
+                .h(28.0)
+                .px(8.0)
+                .center()
+                .radius(7.0)
+                .tab_index(-1)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+                .child(text("Bcc").font(ty::UI).color(i.muted).a11y_hidden())
+                .on_press_tx(|s: &mut S, tx: &mut Tx| show_cc(s, Field::Bcc, tx));
+            k.interactive(b)
+        });
+        fields = fields
+            .child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)))
+            .child(rule())
+            .child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc));
+        if bcc {
+            fields = fields.child(rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None));
+        }
+    } else {
+        fields = fields.child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)));
+    }
+    if let Some(pick) = pick_row {
+        fields = fields.child(rule()).child(field_row::<S>(k, "compose-from".into(), "From", None, pick));
+    }
+    // From an address it can't send from (not verified, or gone from the account): said here,
+    // with the address as it is; never swapped for another without a word (round 16).
+    if let Some(why) = crate::compose::unusable(mail.directory(), &d.account, &f.from) {
+        fields = fields.child(row().key("compose-from-unusable").role("status").label(crate::words::unusable_line(&f.from, why)).w_full().pl(LABEL_W).pb(8.0).child(text(crate::words::unusable_line(&f.from, why)).font(ty::UI).color(k.c.danger.fg).wrap().w_full()));
+    }
+    if senders.len() > 1 {
+        if c.from_open {
+            // A list the arrows and type-ahead move through; Return or Space picks; Escape closes
+            // it alone and gives the keys back to the From button.
+            // Letters typed move to the address whose leading part (its domain when the part before
+            // the @ is shared) starts so: "post" finds postbox.example among six jordan@ addresses.
+            let choices: Vec<(String, String)> = senders.iter().map(|(account, address, label)| (crate::compose::list_label(mail.directory(), account, address, label).0.to_lowercase(), address.clone())).collect();
+            let mut list = col().key("from-choices").role("listbox").label("From").focus_group().pl(LABEL_W).pb(8.0).gap(2.0).on_key(move |s: &mut S, k: &KeyEvent, tx: &mut Tx| {
+                if k.key == RKey::Escape {
+                    s.compose_from_open();
+                    move_keys(s, tx, "compose-from-pick".to_owned());
+                    return true;
+                }
+                if let RKey::Text(t) = &k.key
+                    && !k.mods.cmd && !k.mods.ctrl && !k.mods.alt
+                    && t.chars().all(|ch| !ch.is_whitespace())
+                {
+                    let typed = s.compose_from_typed(t);
+                    let hit = choices.iter().find(|(lead, _)| lead.starts_with(&typed)).or_else(|| choices.iter().find(|(_, a)| a.to_lowercase().starts_with(&typed)));
+                    if let Some((_, address)) = hit {
+                        tx.focus(format!("compose-from-{address}"), true);
+                    }
+                    return true;
+                }
+                false
+            });
+            // Each account's addresses together under its name, when there's more than one (113).
+            let grouped = senders.iter().any(|(a, _, _)| *a != senders[0].0);
+            let unusable = crate::compose::unusable_senders(mail.directory(), d);
+            // Addresses it can't send from yet: shown in their account's group, with why, never
+            // chosen (round 16).
+            let unusable_rows = |account: &str| -> Vec<El> {
+                unusable.iter().filter(|(a, _, _)| a == account).map(|(_, address, why)| {
+                    let reason = crate::words::unusable_short(why);
+                    row().key(format!("compose-from-unusable-{address}")).role("option").label(format!("{address}, {reason}")).disabled(true).h(32.0).px(10.0).gap(12.0).center_y().child(text(address.clone()).font(ty::UI).color(i.faint).truncate().shrink().a11y_hidden()).child(text(reason).font(ty::META).color(i.faint).a11y_hidden())
+                }).collect()
+            };
+            let mut last: Option<String> = None;
+            for (account, address, label) in senders {
+                if last.as_deref().is_some_and(|l| l != account) {
+                    list = list.children(unusable_rows(last.as_deref().unwrap_or_default()));
+                }
+                if grouped && last.as_deref() != Some(account.as_str()) {
+                    let name = crate::compose::account_name(mail.directory(), &account);
+                    list = list.child(row().key(format!("from-group-{account}")).role("heading").label(name.clone()).h(24.0).px(10.0).pt(if last.is_some() { 6.0 } else { 0.0 }).center_y().child(text(name).font(ty::META).color(i.faint).truncate().a11y_hidden()));
+                }
+                last = Some(account.clone());
+                let on = account == d.account && address.eq_ignore_ascii_case(&f.from);
+                let (lead, whole) = crate::compose::list_label(mail.directory(), &account, &address, &label);
+                let choice = row()
+                    .key(format!("compose-from-{address}"))
+                    .role("option")
+                    .label(whole.as_ref().map_or_else(|| lead.clone(), |w| format!("{lead}, {w}")))
+                    .checked(on)
+                    .focusable(true)
+                    .focus_selected(on)
+                    .h(32.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(if on { i.selection } else { rune::Color::TRANSPARENT })
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+                    .gap(12.0)
+                    .child(text(lead).font(ty::UI).color(if on { i.text } else { i.muted }).a11y_hidden())
+                    .children(whole.map(|w| text(w).font(ty::UI).color(i.faint).truncate().shrink().a11y_hidden()))
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.compose_from(account.clone(), address.clone());
+                        // The keys go back to the From button, as on a pop-up button, even when
+                        // the draft moved to another account and opened again.
+                        for f in FIELDS {
+                            s.compose_edit(f).focused = false;
+                        }
+                        move_keys(s, tx, "compose-from-pick".to_owned());
+                    });
+                list = list.child(k.interactive(choice));
+            }
+            if let Some(l) = last.as_deref() {
+                list = list.children(unusable_rows(l));
+            }
+            fields = fields.child(list);
+        }
+    }
+    // Spelling is marked in what the person writes (71): the message, and a subject once it isn't
+    // what was filled in ("Fwd: …"); never in addresses or the quoted original. The fields' menu
+    // turns it off and on.
+    let spell = mail.settings().spellcheck;
+    // A new message and a forward name their subject; a reply keeps its conversation's.
+    if matches!(d.mode, Mode::New | Mode::Forward) {
+        // As tall as its row, so the field's bounds are the row's.
+        let subject = rune::text_input(&c.subject, SUBJECT)
+            .key("compose-field-subject")
+            .single_line()
+            .py(if short { 4.0 } else { 9.0 })
+            .grow(1.0)
+            // A long subject scrolls inside the field rather than pushing past the composer.
+            .min_w(0.0)
+            .shrink()
+            .color(i.text)
+            .placeholder("Subject", i.faint)
+            .caret(i.text, k.selection())
+            .label("Subject")
+            .spellcheck(spell && c.subject.text != f.given_subject)
+            .on_edit(|s: &mut S| s.compose_edit(Field::Subject))
+            .on_input_change(|s: &mut S, tx: &mut Tx| s.compose_edited(Field::Subject, tx))
+            .on_input_key(keys::<S>(Field::Subject))
+            .on_input_paste(attachment_paste::<S>)
+            // An Arabic or Hebrew subject reads right to left (one line: its first strong letter).
+            .dir_by_paragraph();
+        fields = fields.child(row().key("compose-subject").role("presentation").w_full().pt(if short { 2.0 } else { 10.0 }).child(subject));
+    }
+    let body = rune::text_input(&c.body, look.body)
+        .key(BODY_KEY)
+        .w_full()
+        .color(i.body)
+        .placeholder(match d.mode { Mode::New => "Write your message", Mode::Forward => "Add a note", Mode::Reply | Mode::ReplyAll => "Write your reply" }, i.faint)
+        // The signature put there for them reads as the app's, in the secondary tone, until
+        // they change it; then it's their words like the rest (86). It stays plain text in the
+        // field, edited as any other line.
+        .spans(signature_tone(&c.body.text, &f.signature, i.muted))
+        .caret(i.text, k.selection())
+        .label("Message")
+        // Nothing typed yet, only the signature put there for them: nothing of theirs to mark.
+        .spellcheck(spell && !c.body.text.strip_suffix(f.signature.as_str()).filter(|_| !f.signature.is_empty()).unwrap_or(&c.body.text).trim().is_empty())
+        .on_edit(|s: &mut S| s.compose_edit(Field::Body))
+        .on_input_change(|s: &mut S, tx: &mut Tx| s.compose_edited(Field::Body, tx))
+        .on_input_key(keys::<S>(Field::Body))
+        // Return breaks the line, as in any mail composer (Rune's multi-line field submits on it).
+        .on_submit(new_line::<S>(Field::Body))
+        // Formatted text pastes as its words (the field keeps none of the formatting); a file or
+        // an image says, in one line, what can't be done yet.
+        .on_input_paste(|s: &mut S, content: &rune::ClipboardContent, tx: &mut Tx| {
+            attachment_paste(s, content, tx)
+        })
+        // Each paragraph in its own direction, as the system's text fields do: a reply written
+        // in Arabic or Hebrew lines up on the right, a Latin line under it on the left.
+        .dir_by_paragraph();
+    // The message grows with its text, with no viewport of its own: the reader (or the new
+    // message's page) scrolls to follow the caret, as a browser does for a growing textarea.
+    // Short: five lines to start (the field brought into view with the keys leaves four above
+    // the foot held at the pane's edge), the message closer under the rule (73).
+    let min_lines = if short { 5 } else { min_lines.max(3) };
+    let mut writing = col().key("compose-writing").w_full().gap(14.0).pt(if short { 6.0 } else { 14.0 }).child(body.min_h(min_lines as f32 * look.body.line_px()).animate_edit_layout());
+    // In a short window the files are one line beside Send ("3 files") until it's pressed (73).
+    let files_folded = short && !f.attachments.is_empty() && !c.files_all;
+    if !f.attachments.is_empty() && !files_folded {
+        writing = writing.child(files_list::<S>(k, mail, c, d));
+    }
+    // A forward begun before its message's parts were known: its files are on their way (4W4).
+    if c.files_wait.is_some() {
+        writing = writing.child(row().key("compose-files-wait").w_full().h(36.0).center_y().child(text("Getting the files from the forwarded message…").font(ty::UI).color(i.muted).role("status")));
+    }
+    let mut quote_in_foot = None;
+    if !f.quote.is_empty() {
+        let open = f.show_quote;
+        let words = if open { "Hide quoted text" } else { "Show quoted text" };
+        let toggle = row()
+            .key("compose-quote-toggle")
+            .role("button")
+            .label(words)
+            .expanded(open)
+            .h(28.0)
+            .px(10.0)
+            .ml(if short { 0.0 } else { -10.0 })
+            .center()
+            .radius(7.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            .child(text(words).font(ty::UI).color(i.muted).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                s.compose_toggle(false);
+                tx.scroll_into_view(AREA_KEY);
+            });
+        // Short (6R6): the toggle rides in the foot beside Discard, where Send never covers it.
+        if short {
+            quote_in_foot = Some(k.interactive(toggle));
+        } else {
+            writing = writing.child(row().child(k.interactive(toggle)));
+        }
+        if open {
+            let quote_font = if look.body.size < theme::reading::BODY.size { theme::reading::QUOTE_NARROW } else { theme::reading::QUOTE };
+            let quote = rune::text_input(&c.quote, quote_font)
+                .key("compose-quote")
+                .w_full()
+                .color(i.muted)
+                .caret(i.text, k.selection())
+                .label("Quoted text")
+                .spellcheck(false)
+                .on_edit(|s: &mut S| s.compose_edit(Field::Quote))
+                .on_input_change(|s: &mut S, tx: &mut Tx| s.compose_edited(Field::Quote, tx))
+                .on_input_key(keys::<S>(Field::Quote))
+                .on_submit(new_line::<S>(Field::Quote))
+                .on_input_paste(attachment_paste::<S>)
+                .dir_by_paragraph();
+            writing = writing.child(row().w_full().child(el().w(2.0).h_full().fill(i.rule).mr(14.0).a11y_hidden()).child(col().grow(1.0).min_w(0.0).child(quote.min_h(3.0 * quote_font.line_px()).animate_edit_layout())));
+        }
+    }
+    // A reply follows the conversation's messages, a hairline above it as above each of them.
+    let mut doc = col().key("compose").role("group").label(d.mode.name()).w_full();
+    // A short window's reply opens flush under the bar (109): its hairline at the bar's edge and
+    // the reader's 24 pt edge fade over its own air, never over the conversation's leftovers.
+    let flush = short && d.thread.is_some();
+    if d.thread.is_some() {
+        doc = doc.child(rule()).child(el().h(if flush { 24.0 } else { 14.0 }));
+    }
+    // What the person should know before sending that isn't a problem ("…will go as a new
+    // message"): in a short window, once above the fields, not as a second foot under Send.
+    let (line_top, line_foot) = match c.line.as_ref() {
+        Some((_, false)) if short => (c.line.as_ref(), None),
+        other => (None, other),
+    };
+    let doc = doc.children(server_bar::<S>(k, d)).children(line_top.map(|(line, _)| text(line.clone()).key("compose-line").font(ty::META).color(i.muted).wrap().w_full().pb(6.0))).child(fields).child(rule()).child(writing);
+    // Send stays with the writing, just under it as it grows, and holds to the pane's foot once
+    // the message reaches it.
+    // Why it didn't send, in full, with Send where the eye already is: the foot holds to the
+    // pane's bottom edge, so the line is never below the window. It wraps under the buttons
+    // rather than being cut short.
+    let line = line_foot.map(|(line, problem)| text(line.clone()).key("compose-line").font(ty::UI).color(if *problem { k.c.danger.fg } else { i.muted }).wrap().w_full());
+    // Where the words are kept, quietly, once they've been saved (6W9): "Saved on this Mac"
+    // until the account's server has them. Not in a short window, where the foot is full.
+    let saved_word = (d.engine && !short && d.revision > 0 && !d.is_empty()).then(|| text(crate::words::draft_saved(crate::compose::on_server(d), c.saved_on.as_deref())).key("compose-saved").font(ty::META).color(i.faint).mr(8.0));
+    // On a phone the buttons fill their line: it goes over them.
+    let (saved_over, saved_word) = if theme::frame::phone() { (saved_word, None) } else { (None, saved_word) };
+    let foot = col()
+        .key("compose-foot")
+        .w_full()
+        .pt(if short { 8.0 } else { 20.0 })
+        .pb(if short { 8.0 } else { 16.0 })
+        .gap(8.0)
+        .fill(i.page)
+        .sticky_bottom(0.0)
+        .children((d.engine && c.later_open).then(|| later_row::<S>(k, mail, c)))
+        .children(saved_over)
+        .child(row().w_full().gap(6.0).center_y().child(send_button::<S>(k)).children(d.engine.then(|| later_button::<S>(k, c.later_open))).child(button::<S>(k, "compose-discard", "Discard", false, None, Event::DiscardDraft)).children(quote_in_foot).child(el().grow(1.0)).children(saved_word).children(files_folded.then(|| files_line::<S>(k, f.attachments.len()))).child(attach_button::<S>(k)))
+        .children(line);
+    // The composer's end, below the foot: brought into view while writing at the message's end,
+    // so the last line shows above the foot held at the pane's edge.
+    let end = el().key(END_KEY).w_full().h(0.0).a11y_hidden();
+    // Tall enough to scroll up under the bar, though it ends the conversation (109).
+    // A new message fills its page, Send at the page's foot.
+    let room = match (flush, d.thread.is_none() || mail.composing_new()) {
+        (true, _) => rune::memo::layout_size("reader-body").map_or(0.0, |[_, h]| h),
+        (false, true) => page_room(mail),
+        (false, false) => 0.0,
+    };
+    // Where the caret is, with the foot's height under it: what a phone's keyboard coming up
+    // brings into view.
+    let area = c.drawn.get();
+    let caret = theme::frame::caret().map(|at| el().key(CARET_KEY).absolute(0.0, at[1] - area[1]).w(1.0).h(at[3] + 104.0).a11y_hidden());
+    col().key(AREA_KEY).w_full().gap(10.0).min_h(room).child(doc).child(el().grow(1.0).cursor(rune::Cursor::Text).on_press_tx(|s: &mut S, _tx: &mut Tx| s.compose_edit(Field::Body).focused = true).a11y_hidden()).child(foot).child(end).children(caret).drawn_rect_into(&c.drawn).on_key(cycle::<S>).on_spellcheck(spell, |s: &mut S, on: bool, tx: &mut Tx| s.send(Event::SetSpellcheck(on), tx)).on_drop_files(|s: &mut S, files: &[std::path::PathBuf], tx: &mut Tx| s.compose_attach(files, tx))
+}
+
+/// Where the account has this draft, when something happened to it elsewhere (round 8's draft
+/// sync): changed on another device (both kept; neither choice loses a word), deleted there, or
+/// sent from there while it was open here (it can't be sent again). One line, above the fields.
+fn server_bar<S: Host>(k: &Kit, d: &crate::compose::Draft) -> Option<El> {
+    use inbox_api::DraftServer as Ds;
+    let i = theme::ink(k.dark);
+    let (words, buttons): (&str, Vec<El>) = match &d.server {
+        Ds::Conflict { .. } => (
+            crate::words::DRAFT_CHANGED_ELSEWHERE,
+            vec![
+                small_button::<S>(k, "draft-keep-this", "Keep this one", |s: &mut S, _| s.compose_keep_this()),
+                small_button::<S>(k, "draft-open-other", "Open the other", |s: &mut S, tx| s.compose_open_other(tx)),
+            ],
+        ),
+        Ds::DeletedElsewhere => (crate::words::DRAFT_DELETED_ELSEWHERE, vec![small_button::<S>(k, "draft-keep-it", "Keep it", |s: &mut S, _| s.compose_keep_this())]),
+        Ds::SentElsewhere => (crate::words::DRAFT_SENT_ELSEWHERE, vec![]),
+        _ => return None,
+    };
+    Some(
+        row()
+            .key("compose-server")
+            .role("status")
+            .label(words.to_owned())
+            .w_full()
+            .min_h(40.0)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .flex_wrap()
+            .child(text(words).font(weight(ty::UI, 560.0)).color(i.text).wrap().shrink().min_w(0.0).a11y_hidden())
+            .children(buttons),
+    )
+}
+
+fn small_button<S: Host>(k: &Kit, key: &str, label: &str, act: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    let i = theme::ink(k.dark);
+    k.interactive(
+        row()
+            .key(key.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(7.0)
+            .fill(i.chip)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(label.to_owned()).font(ty::UI).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| act(s, tx)),
+    )
+}
+
+/// The files as one line beside Send in a short window ("3 files"); a press shows their rows.
+fn files_line<S: Host>(k: &Kit, n: usize) -> El {
+    let i = theme::ink(k.dark);
+    let words = crate::words::plural(n, "{n} file", "{n} files");
+    let b = row()
+        .key("compose-files-line")
+        .role("button")
+        .label(format!("{words} attached, show them"))
+        .h(32.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(7.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::PAPERCLIP, 14.0).color(i.muted).a11y_hidden())
+        .child(text(words).font(ty::UI).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+            s.compose_all_files();
+            tx.scroll_into_view(FILES_KEY);
+        });
+    k.interactive(b)
+}
+
+const FILES_KEY: &str = "compose-files";
+
+/// Up to this many files show their rows at once; past it the first few and "Show all".
+const FILES_MANY: usize = 8;
+const FILES_FEW: usize = 6;
+const THUMB: f32 = 28.0;
+
+/// The files going with the draft, under the message: a picture's thumbnail or the file's
+/// kind, its name, its size (or that it moved, changed or is empty), and a way to take it off;
+/// then, when it matters, their size together against what the provider takes.
+fn files_list<S: Host>(k: &Kit, mail: &Mail, c: &Composer, d: &crate::compose::Draft) -> El {
+    use crate::compose::{FileNow, Source};
+    use crate::parts::thread::{file_size, kind};
+    let i = theme::ink(k.dark);
+    let all = &d.fields.attachments;
+    let shown = if all.len() <= FILES_MANY || c.files_all { all.len() } else { FILES_FEW };
+    let mut list = col().key(FILES_KEY).w_full().gap(2.0).role("list").label(crate::words::plural(all.len(), "{n} attachment", "{n} attachments"));
+    for (n, a) in all.iter().enumerate().take(shown) {
+        let now = c.files_now.get(n).copied().unwrap_or(FileNow::Here);
+        let (what, glyph) = kind(&a.mime, &a.name);
+        let size = if a.bytes == 0 { "Empty file".to_owned() } else { file_size(a.bytes) };
+        let (meta, bad) = match now {
+            FileNow::Gone => ("Moved or deleted since it was attached".to_owned(), true),
+            FileNow::Changed(b) => (format!("Changed since it was attached · now {}", if b == 0 { "empty".to_owned() } else { file_size(b) }), false),
+            FileNow::Here => (format!("{what} · {size}"), false),
+        };
+        // An account's file: the engine's copy being taken, fetched from the original, or failed.
+        let (meta, bad) = match (&a.engine, a.token) {
+            (None, Some(_)) => ("Attaching…".to_owned(), false),
+            (Some(e), _) => match &e.state {
+                inbox_api::AttachState::Fetching { received, total: Some(t) } if *t > 0 => (crate::words::fill("Getting it from the original… {pct}%", &[("pct", &(received * 100 / t).to_string())]), false),
+                inbox_api::AttachState::Fetching { .. } => ("Getting it from the original…".to_owned(), false),
+                inbox_api::AttachState::Failed { .. } => ("Couldn't be fetched from the original".to_owned(), true),
+                inbox_api::AttachState::Ready => (meta, bad),
+            },
+            _ => (meta, bad),
+        };
+        // A forward's files are the original's; a continued draft's (its parts, too) the saved draft's.
+        let meta = match (&a.source, d.mode) {
+            (Source::Forwarded { .. }, crate::compose::Mode::Forward) => format!("From the forwarded message · {meta}"),
+            (Source::Forwarded { .. }, _) => format!("From the saved draft · {meta}"),
+            _ => meta,
+        };
+        let thumb = (a.is_picture() && now != FileNow::Gone).then(|| a.path()).flatten().and_then(|p| mail.files().thumb(p, &a.mime, a.bytes));
+        let mark = match thumb {
+            Some((px, [w, h])) => {
+                let s = (THUMB / w).max(THUMB / h);
+                el().size(THUMB, THUMB).radius(5.0).clip_rounded(5.0).center().child(el().size((w * s).round(), (h * s).round()).pixels(&px)).a11y_hidden()
+            }
+            None => row().size(THUMB, THUMB).radius(6.0).fill(i.chip).center().child(icon(glyph, 14.0).color(i.muted)).a11y_hidden(),
+        };
+        let name = a.name.clone();
+        let remove = row()
+            .key(format!("compose-file-{n}-remove"))
+            .role("button")
+            .label(format!("Remove {name}"))
+            .help(format!("Remove {name}"))
+            .size(26.0, 26.0)
+            .center()
+            .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::CLOSE, 12.0).color(i.muted).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.compose_unattach(n, tx));
+        let words = col().gap(1.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(a.name.clone()).font(ty::UI_MEDIUM).color(if bad { i.muted } else { i.text }).truncate().a11y_hidden())
+            .child(text(meta.clone()).font(ty::META).color(if bad { k.c.danger.fg } else { i.faint }).truncate().a11y_hidden());
+        list = list.child(
+            row()
+                .key(format!("compose-file-{n}"))
+                .role("listitem")
+                .label(format!("{}, {meta}", a.name))
+                .w_full()
+                .h(40.0)
+                .gap(10.0)
+                .center_y()
+                .child(mark)
+                .child(words)
+                .child(k.interactive(remove)),
+        );
+    }
+    if shown < all.len() {
+        let words = crate::words::plural(all.len(), "Show all {n} file", "Show all {n} files");
+        let more = row()
+            .key("compose-files-all")
+            .role("button")
+            .label(words.clone())
+            .h(28.0)
+            .px(10.0)
+            .ml(-10.0)
+            .center()
+            .radius(7.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(words).font(ty::UI).color(i.muted).a11y_hidden())
+            .on_press_tx(|s: &mut S, _tx: &mut Tx| s.compose_all_files());
+        list = list.child(row().child(k.interactive(more)));
+    }
+    if let Some((line, over)) = files_total(mail, c, d) {
+        list = list.child(text(line).key("compose-files-total").font(ty::UI).color(if over { k.c.danger.fg } else { i.muted }).wrap().w_full().pt(4.0));
+    }
+    list
+}
+
+/// The message's size when it matters: two or more files past 5 MB, or near or over what one
+/// message can carry at the account's provider. The size is what is sent (files grow by a third
+/// in base64), against the provider's limit on the whole message (7R6: the meter counted the
+/// file, 20.0 MB "of 25.0 MB", while 28.7 MB went).
+fn files_total(mail: &Mail, c: &Composer, d: &crate::compose::Draft) -> Option<(String, bool)> {
+    use crate::compose::MB;
+    let total = c.files_bytes();
+    let account = mail.directory().account(&d.account);
+    let files_limit = account.and_then(|a| a.send_limit);
+    let limit = account.and_then(crate::compose::sent_limit);
+    let sent = crate::compose::sent_size(total, c.body.text.len() + d.fields.quote.len());
+    let size = crate::parts::thread::file_size(sent);
+    // Whole sentences, one per case, with sizes as values (translatable; no glued parts).
+    let Some(limit) = limit else {
+        return (d.fields.attachments.len() > 1 && total >= 5 * MB).then(|| (crate::words::fill("{size} in all.", &[("size", &crate::parts::thread::file_size(total))]), false));
+    };
+    let max = crate::parts::thread::file_size(limit);
+    // Over either of the provider's limits (the files' own, or the whole message as sent).
+    if sent > limit || files_limit.is_some_and(|f| total > f) {
+        return Some((crate::words::fill("{size} as sent: over the {max} this account can send in one message, so the server won't take it. Remove some files, or send them in two messages.", &[("size", &size), ("max", &max)]), true));
+    }
+    // Past half of it a message is big enough to say its size.
+    let near = sent * 2 >= limit;
+    let several = d.fields.attachments.len() > 1 && total >= 5 * MB;
+    (near || several).then(|| (crate::words::fill("{size} as sent, of the {max} this account can send in one message.", &[("size", &size), ("max", &max)]), false))
+}
+
+/// Opens the Attach dialog (the Attach button, ⇧⌘A); the file picked joins the draft.
+pub fn attach_dialog<S: Host>(_s: &mut S, tx: &mut Tx) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = tx;
+        return crate::web::pick();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    attach_panel::<S>(tx);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn attach_panel<S: Host>(tx: &mut Tx) {
+    let options = rune::FileDialogOptions { title: "Attach File".to_owned(), directory: None, file_name: None, filters: Vec::new() };
+    tx.open_file(options, |s: &mut S, result: rune::FileDialogResult, tx: &mut Tx| match result {
+        Ok(Some(path)) => s.compose_attach(&[path], tx),
+        Ok(None) => {}
+        // The system's reason stays out of it (it reads as code); what to do is the same.
+        Err(_) => s.compose_line("The Attach window couldn't open. Try again in a moment."),
+    });
+}
+
+/// ⇧⌘A, wherever the keys are in the composer.
+fn is_attach(k: &KeyEvent) -> bool {
+    k.mods.shift && k.is_command('a')
+}
+
+fn attach_button<S: Host>(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("compose-attach")
+        .role("button")
+        .label("Attach a file")
+        .help(if crate::keys::mac() { "Attach a file (⇧⌘A)" } else { "Attach a file (Ctrl+Shift+A)" })
+        .h(36.0)
+        .px(10.0)
+        .gap(6.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::PAPERCLIP, 14.0).color(i.muted).a11y_hidden())
+        .child(text("Attach").font(ty::UI).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| attach_dialog(s, tx));
+    k.interactive(b)
+}
+
+/// Return in the message or the quoted text: a line break where the caret is.
+fn new_line<S: Host>(f: Field) -> impl Fn(&mut S, &mut Tx) + 'static {
+    move |s: &mut S, tx: &mut Tx| {
+        s.compose_edit(f).insert("\n");
+        s.compose_edited(f, tx);
+    }
+}
+
+/// Files or a picture pasted into any of the composer's fields (Finder's copied files come
+/// with their names as text too): they're attached. False for anything else, which the field
+/// pastes as it does.
+fn attachment_paste<S: Host>(s: &mut S, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+    if !content.files().is_empty() {
+        s.compose_attach(content.files(), tx);
+        return true;
+    }
+    if content.text().trim().is_empty()
+        && let Some(picture) = content.image()
+    {
+        s.compose_attach_picture(picture.png(), tx);
+        return true;
+    }
+    false
+}
+
+/// The new message's room, as last laid out.
+const ROOM_KEY: &str = "compose-room";
+
+/// A new message where the layout shows a conversation: its subject as the title, then the
+/// writing area at the reading measure and type, the message filling the pane's height.
+pub fn new_page<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook) -> El {
+    // This frame's pane, and the reading column's own edges in it.
+    let pane = crate::parts::thread::pane();
+    let (at, width) = crate::parts::thread::column_edges(look, pane);
+    let (look, margin) = crate::parts::thread::fitted(look, pane);
+    let title = c.draft.as_ref().map(|d| d.fields.subject.trim()).filter(|s| !s.is_empty()).unwrap_or("New message").to_owned();
+    // A comfortable start; it grows with the text, Send just under it.
+    let lines = 6;
+    let doc = col()
+        .key("new-message")
+        .w_full()
+        // Short (73): the title closer to the band and to the header rows.
+        .pt(if short() { 12.0 } else { look.top })
+        .pb(if short() { 16.0 } else { foot() })
+        .gap(0.0)
+        // Named for assistive technology; on screen the subject is the page's heading.
+        .child(el().h(0.0).role("heading").label(title))
+        .child(row().w_full().px(12.0).child(area_sized::<S>(k, mail, c, look, lines)));
+    // Room at the foot for a notice, as the reader keeps (`notice::room`): one never covers the
+    // new message's words or Send (6R6).
+    col().key(ROOM_KEY).w_full().h_full().min_h(0.0).pb(crate::parts::notice::room(mail)).child(k.scroll_bar(col().key("compose-scroll").w_full().h_full().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(row().w_full().pl(at).pr(margin).child(doc.w_full().max_w(width)).child(el().grow(1.0).a11y_hidden()))))
+}
+
+/// A scheduled message opened from Scheduled: its subject, then the block its conversation
+/// shows (who it's to, when it goes, its words, Edit, Send now and Cancel). The keys land on the
+/// page (`thread::KEY`); Tab reaches the buttons, Escape goes back to the list.
+pub fn scheduled_page<S: Host>(k: &Kit, mail: &Mail, o: &Outgoing, look: ReaderLook) -> El {
+    let i = theme::ink(k.dark);
+    let [w, _] = rune::memo::layout_size(SCHEDULED_ROOM).unwrap_or([1000.0, 800.0]);
+    let (look, margin) = crate::parts::thread::fitted(look, w);
+    let subject = o.draft.fields.subject.trim();
+    let title = if subject.is_empty() { "(No subject)".to_owned() } else { subject.to_owned() };
+    let doc = col()
+        .key(format!("scheduled-{}", o.id))
+        .w_full()
+        .pt(if short() { 12.0 } else { look.top })
+        .pb(if short() { 16.0 } else { foot() })
+        .gap(if short() { 10.0 } else { 28.0 })
+        .child(col().w_full().px(12.0).child(text(title).font(look.title).color(i.text).wrap().role("heading")))
+        .children(outgoing::<S>(k, mail, vec![o], look));
+    col()
+        .key(crate::parts::thread::KEY)
+        .label(crate::words::SCHEDULED)
+        .focusable(true)
+        .no_focus_ring()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(col().key(SCHEDULED_ROOM).w_full().h_full().min_h(0.0).pb(crate::parts::notice::room(mail)).child(k.scroll_bar(col().key("scheduled-scroll").w_full().h_full().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(measured(doc, look.measure, margin)))))
+}
+const SCHEDULED_ROOM: &str = "scheduled-room";
+
+/// "Sending…", with how far a large message has gone up ("Sending… 47%").
+pub fn sending_words(progress: Option<(u64, u64)>) -> String {
+    match progress {
+        Some((s, t)) if t > 0 && s < t => crate::words::fill("Sending… {pct}%", &[("pct", &(s * 100 / t).to_string())]),
+        _ => "Sending…".to_owned(),
+    }
+}
+
+/// The person's messages on their way in this conversation, after its messages.
+pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: ReaderLook) -> Vec<El> {
+    let i = theme::ink(k.dark);
+    list.into_iter()
+        .map(|o| {
+            let f = &o.draft.fields;
+            // Who it went to as the person chose them: names where known, then Cc and Bcc (a
+            // reply all's Cc was missing: "did Tomás get it?").
+            // The person's own addresses as the reader says them (its round 15): "me" for this
+            // account's, "me · beta" for another account's.
+            let names = |list: &[String]| list.iter().map(|t| crate::compose::own_name(mail.directory(), address_of(t), &o.draft.account).or_else(|| crate::compose::display_name(t)).unwrap_or_else(|| address_of(t).to_owned())).collect::<Vec<_>>().join(", ");
+            let mut to = names(&f.to);
+            for (word, list) in [("Cc", &f.cc), ("Bcc", &f.bcc)] {
+                if !list.is_empty() {
+                    to = format!("{to} · {word} {}", names(list));
+                }
+            }
+            let (state, problem) = match &o.state {
+                SendState::Held { .. } => (sending_words(o.progress), false),
+                SendState::Waiting => (o.why.as_ref().map_or_else(|| "Waiting to send".to_owned(), |(r, n)| crate::words::waiting(r, *n, mail.clock())), o.why.as_ref().is_some_and(|(r, _)| crate::words::waiting_acts(r))),
+                SendState::Sent => (mail.clock().time(o.at_ms), false),
+                SendState::Unclear => ("Not sure it was sent.".to_owned(), true),
+                SendState::NotFound => ("Not sure it was sent: it isn't in Sent.".to_owned(), true),
+                SendState::Failed(why) => (why.clone(), true),
+                SendState::Scheduled { at_ms } => (crate::words::scheduled_line(&mail.clock().when(*at_ms)), false),
+                SendState::Maybe => (crate::words::MAYBE_SENT.to_owned(), true),
+                SendState::Relayed { mac } => (crate::words::sending_from(mac), false),
+            };
+            let header = row()
+                .key("header")
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(col().grow(1.0).min_w(0.0).gap(1.0).child(text("Me").font(look.sender).color(i.text)).child(text(format!("To {to}")).font(ty::UI).color(i.muted).truncate()))
+                .child(row().h(look.sender.line_height).center_y().child(text(state).key("send-state").font(ty::META).color(if problem { k.c.danger.fg } else { i.faint })));
+            let mut block = col().key(format!("out-{}", o.id)).w_full().gap(16.0).px(12.0).child(header).child(text(f.body.clone()).font(look.body).color(if matches!(o.state, SendState::Held { .. } | SendState::Waiting | SendState::Scheduled { .. } | SendState::Relayed { .. }) { i.muted } else { i.body }).wrap().w_full());
+            // Going up in chunks: Stop sending brings it back as the draft.
+            if o.progress.is_some_and(|(s, t)| s < t) {
+                block = block.child(row().gap(4.0).ml(-10.0).child(button::<S>(k, "stop-sending", "Stop sending", false, None, Event::UndoSend(o.id))));
+            }
+            // Waiting: it goes by itself when it can; until then it can be taken back to edit
+            // (and discarded there).
+            // Send later: it waits for its time; it can still be changed, sent now or not sent.
+            if matches!(o.state, SendState::Scheduled { .. }) {
+                block = block.child(row().gap(4.0).ml(-10.0).child(button::<S>(k, "edit-scheduled", "Edit", false, None, Event::UndoSend(o.id))).child(button::<S>(k, "send-now", "Send now", false, None, Event::SendNow(o.id))).child(button::<S>(k, "unschedule", "Cancel", false, None, Event::Unschedule(o.id))));
+            }
+            // Maybe sent already: the person decides (round 17).
+            if o.state == SendState::Maybe {
+                block = block.child(row().gap(4.0).ml(-10.0).child(button::<S>(k, "send-anyway", "Send anyway", false, None, Event::SendAgain(o.id))).child(button::<S>(k, "edit-maybe", "Edit", false, None, Event::UndoSend(o.id))));
+            }
+            if o.state == SendState::Waiting {
+                // Try now when the engine is waiting for something that may be back (4W5: offline,
+                // a server's backoff); the demo's goes by itself.
+                let try_now = o.draft.engine.then(|| button::<S>(k, "try-waiting", "Try now", false, None, Event::TrySend(o.id)));
+                block = block.child(row().gap(4.0).ml(-10.0).children(try_now).child(button::<S>(k, "edit-waiting", "Edit", false, None, Event::UndoSend(o.id))));
+            }
+            // The engine's "not sure" first looks in Sent; Send again only once it isn't there
+            // (it may then arrive twice).
+            let again = o.state == SendState::NotFound || (o.state == SendState::Unclear && !o.draft.engine);
+            if matches!(o.state, SendState::Unclear | SendState::NotFound) {
+                block = block.child(row().gap(4.0).ml(-10.0).child(button::<S>(k, "check-again", "Check again", false, None, Event::CheckAgain(o.id))).children(again.then(|| button::<S>(k, "send-again", "Send again", false, None, Event::SendAgain(o.id)))));
+            }
+            col().key(format!("outgoing-{}", o.id)).w_full().child(el().h(1.0).w_full().mx(12.0).fill(i.rule)).child(el().h(22.0)).child(block).child(el().h(28.0))
+        })
+        .collect()
+}
+
+/// "Draft", in the muted ink: a mark, not an alarm.
+pub fn draft_word(k: &Kit) -> El {
+    text("Draft").key("draft-mark").font(weight(ty::META, 560.0)).color(theme::ink(k.dark).muted)
+}
