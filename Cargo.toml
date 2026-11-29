@@ -49,3 +49,8 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "bc05f817ed
 [profile.dev.package."*"]
 debug = false
 opt-level = 3
+
+# The invitation parser's tests hold hostile input to a time budget; measured unoptimised on a
+# slow CI runner the budget is about the runner, not the parser.
+[profile.dev.package.inbox-mail]
+opt-level = 2
