@@ -67,7 +67,13 @@ jobs:
           cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/workspace.json"
           if jq -e '.packages[] | select(.name == "inbox-server") | .targets[] |
               select(.name == "mesh" and (.kind | index("test")))' "$RUNNER_TEMP/workspace.json" >/dev/null; then
-            cargo test --locked -p inbox-server --test mesh --config 'profile.dev.package."*".opt-level=0' -- --ignored
+            # The Gmail stand-in imports the gmail-adapter checkout, which isn't public yet: the suite
+            # runs where one exists (the build Mac), and is skipped here until it does.
+            if [ -d "${INBOX_GMAIL_ADAPTER:-$HOME/dev/gmail-adapter}/src" ]; then
+              cargo test --locked -p inbox-server --test mesh --config 'profile.dev.package."*".opt-level=0' -- --ignored
+            else
+              echo "::notice::two-server suite skipped: no gmail-adapter checkout"
+            fi
           fi
   wasm:
     runs-on: ubuntu-24.04

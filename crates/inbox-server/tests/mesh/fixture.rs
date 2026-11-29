@@ -152,6 +152,7 @@ impl Gmail {
         command
             .arg(&script)
             .arg(&dir)
+            .args(std::env::var_os("INBOX_GMAIL_ADAPTER"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
