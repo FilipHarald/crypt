@@ -459,7 +459,11 @@ impl Imap {
         }
         // Round 12: a move of one message too goes the set's way (MOVE, or a COPY confirmed by
         // COPYUID before its source goes, where MOVE is missing; was refused without MOVE).
-        if op.targets.len() > 1 || matches!(op.action, s::Action::Move { .. }) {
+        // Read and star changes of one message go the set's way too (plain UID STORE
+        // after reading the message's flags). The single path's CONDSTORE STORE (UNCHANGEDSINCE
+        // the modseq just fetched) is refused with MODIFIED by some servers (Purelymail) even
+        // when nothing changed, so every one-message read or star change ended as a conflict.
+        if op.targets.len() > 1 || matches!(op.action, s::Action::Move { .. } | s::Action::SetRead(_) | s::Action::SetStar(_)) {
             return self.apply_set(op).await;
         }
         let [t] = op.targets.as_slice() else {
