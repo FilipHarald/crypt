@@ -2135,9 +2135,10 @@ impl Worker {
                 c.writes = true;
                 let epoch = self.accounts[&a].epoch;
                 let dir = self.dir.clone();
+                let fixture = self.fixture;
                 self.jobs.spawn(async move {
                     let result = async {
-                        Ok(connect(c, dir, true, vec![], false)
+                        Ok(connect(c, dir, fixture, vec![], false)
                             .await?
                             .writable_folders()
                             .await?)
