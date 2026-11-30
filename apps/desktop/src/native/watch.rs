@@ -28,13 +28,13 @@ use crate::host::Host;
 use crate::mail::{Event, Item};
 
 /// Conversations looked at for their bundles and for what's been read: the newest of All Inboxes.
-const PAGE: usize = 40;
+pub(super) const PAGE: usize = 40;
 /// Arrivals asked for at a time; the feed's `last` skips any beyond them.
-const FEED: usize = 200;
+pub(super) const FEED: usize = 200;
 /// Notifications posted from one look; more become one summary.
-const AT_ONCE: usize = 3;
+pub(super) const AT_ONCE: usize = 3;
 /// The summary's notification.
-const SUMMARY: &str = "inbox:summary";
+pub(super) const SUMMARY: &str = "inbox:summary";
 
 #[derive(Default)]
 pub struct Watch {
@@ -57,7 +57,7 @@ pub struct Watch {
 }
 
 /// Bundles that never notify.
-fn bulk(category: &str) -> bool {
+pub(super) fn bulk(category: &str) -> bool {
     matches!(category, "Promotions" | "Notifications" | "Updates" | "Newsletters" | "Social")
 }
 
@@ -280,9 +280,9 @@ fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arriv
     if more > 0 {
         let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
         #[cfg(not(target_os = "linux"))]
-        out.push((None, SUMMARY.to_owned(), rune_mac::notify::Notification::new(SUMMARY, "Inbox").body(words)));
+        out.push((None, SUMMARY.to_owned(), rune_mac::notify::Notification::new(SUMMARY, "Crypt").body(words)));
         #[cfg(target_os = "linux")]
-        out.push((None, SUMMARY.to_owned(), inbox_platform::NotifyMessage { id: SUMMARY.to_owned(), title: "Inbox".to_owned(), body: words, ..Default::default() }));
+        out.push((None, SUMMARY.to_owned(), inbox_platform::NotifyMessage { id: SUMMARY.to_owned(), title: "Crypt".to_owned(), body: words, ..Default::default() }));
     }
     for (key, id, n) in out {
         #[cfg(not(target_os = "linux"))]

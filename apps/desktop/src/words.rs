@@ -87,10 +87,10 @@ pub fn trouble(t: &Trouble, clock: &LocalClock, server: &str) -> String {
         (TroubleKind::Offline, true) => "Offline since {since} · trying again at {time}",
         (TroubleKind::SignIn, _) => "Needs to be signed in again",
         (TroubleKind::Certificate, _) => "The server's certificate isn't trusted",
-        (TroubleKind::ServerRefusing, false) => "The server has refused Inbox since {since}",
-        (TroubleKind::ServerRefusing, true) => "The server has refused Inbox since {since} · trying again at {time}",
-        (TroubleKind::RateLimited, false) => "The server asked Inbox to slow down",
-        (TroubleKind::RateLimited, true) => "The server asked Inbox to slow down · trying again at {time}",
+        (TroubleKind::ServerRefusing, false) => "The server has refused Crypt since {since}",
+        (TroubleKind::ServerRefusing, true) => "The server has refused Crypt since {since} · trying again at {time}",
+        (TroubleKind::RateLimited, false) => "The server asked Crypt to slow down",
+        (TroubleKind::RateLimited, true) => "The server asked Crypt to slow down · trying again at {time}",
         (TroubleKind::Unavailable, false) => "The server has been unavailable since {since}",
         (TroubleKind::Unavailable, true) => "The server has been unavailable since {since} · trying again at {time}",
         (TroubleKind::Storage, _) => concat!("Mail couldn't be saved on ", mac!()),
@@ -122,8 +122,8 @@ pub fn not_downloaded(offline: bool, unreachable: bool, server: &str) -> String 
 pub fn newer_version_detail(by: Option<&str>) -> String {
     let version = by.and_then(|b| b.split_whitespace().next()).filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()));
     match version {
-        Some(v) => fill("It was last opened by Inbox {version}. Update Inbox to open it. Nothing in this mail was changed.", &[("version", v)]),
-        None => "A later version of Inbox opened this mail. Update Inbox to open it. Nothing in this mail was changed.".to_owned(),
+        Some(v) => fill("It was last opened by Crypt {version}. Update Crypt to open it. Nothing in this mail was changed.", &[("version", v)]),
+        None => "A later version of Crypt opened this mail. Update Crypt to open it. Nothing in this mail was changed.".to_owned(),
     }
 }
 
@@ -166,8 +166,8 @@ pub fn waiting(reason: &str, next_try_ms: Option<i64>, clock: &LocalClock) -> St
         ("storage", _) => concat!("Couldn't send · there's no space left on ", mac!(), " to keep it"),
         ("serverRefusing", false) => "Waiting to send · the server refused it",
         ("serverRefusing", true) => "Waiting to send · the server refused it · trying again {time}",
-        ("rateLimited", false) => "Waiting to send · the server asked Inbox to slow down",
-        ("rateLimited", true) => "Waiting to send · the server asked Inbox to slow down · trying again {time}",
+        ("rateLimited", false) => "Waiting to send · the server asked Crypt to slow down",
+        ("rateLimited", true) => "Waiting to send · the server asked Crypt to slow down · trying again {time}",
         ("unavailable", false) => "Waiting to send · the server isn't answering",
         ("unavailable", true) => "Waiting to send · the server isn't answering · trying again {time}",
         // Nothing sends it by itself (automatic sending is off); Try now beside it does.
@@ -201,19 +201,19 @@ pub fn waiting_acts(reason: &str) -> bool {
 /// `attachmentsNotReady`: a copy is still being taken or fetched.
 pub const FILE_NOT_READY: &str = "A file is still being attached. Send again when it's listed.";
 /// `attachmentDamaged`: Inbox's copy no longer matches what was attached.
-pub const FILE_COPY_DAMAGED: &str = concat!("Inbox's copy of one of its files was damaged on ", mac!(), ". Remove that file and attach it again.");
+pub const FILE_COPY_DAMAGED: &str = concat!("Crypt's copy of one of its files was damaged on ", mac!(), ". Remove that file and attach it again.");
 /// `attachmentMissing`: Inbox's copy is gone or cut short.
-pub const FILE_COPY_MISSING: &str = concat!("Inbox's copy of one of its files is missing from ", mac!(), ". Remove that file and attach it again.");
+pub const FILE_COPY_MISSING: &str = concat!("Crypt's copy of one of its files is missing from ", mac!(), ". Remove that file and attach it again.");
 
 /// A profile a newer version of the app has opened (the Mac's window at launch, and the in-app
 /// line where no window is shown first): said one way.
-pub const NEWER_VERSION: &str = "This mail was last opened by a newer version of Inbox.";
-pub const NEWER_VERSION_DETAIL: &str = "Update Inbox to open it. Nothing in this mail was changed.";
+pub const NEWER_VERSION: &str = "This mail was last opened by a newer version of Crypt.";
+pub const NEWER_VERSION_DETAIL: &str = "Update Crypt to open it. Nothing in this mail was changed.";
 
 /// A run on a test profile (INBOX_PROFILE, RUNE_DIRS_ROOT) given mail Inbox made for real use:
 /// the engine opens only test mail there (its test-profile mark), so it refused it.
-pub const REAL_AS_TEST: &str = "This is mail from a real Inbox, so it can't be opened as a test profile.";
-pub const REAL_AS_TEST_DETAIL: &str = "Open Inbox with a test profile instead.";
+pub const REAL_AS_TEST: &str = "This is mail from a real Crypt, so it can't be opened as a test profile.";
+pub const REAL_AS_TEST_DETAIL: &str = "Open Crypt with a test profile instead.";
 
 /// Where a draft's words are kept, said quietly by the composer and when it closes: on this Mac
 /// until the account's server has them, then just saved (6W9). Offline it stays on this Mac.
@@ -242,7 +242,7 @@ pub fn draft_row_mark(only_here: bool, date: &str) -> String {
 
 /// Why the mail couldn't be opened at launch, by what is true (native/launch.rs decides; the
 /// Mac's window says these, and the in-app view may too).
-pub const CANNOT_OPEN: &str = "Inbox can't open your mail.";
+pub const CANNOT_OPEN: &str = "Crypt can't open your mail.";
 #[cfg(target_os = "macos")]
 pub const DISK_FULL_TITLE: &str = "Your Mac's disk is full.";
 #[cfg(not(target_os = "macos"))]
@@ -251,9 +251,9 @@ pub const DISK_FULL_TITLE: &str = "Your disk is full.";
 pub const SETTINGS_THIS_COMPUTER: &str = "Settings: This Mac";
 #[cfg(not(target_os = "macos"))]
 pub const SETTINGS_THIS_COMPUTER: &str = "Settings: This computer";
-pub const NOT_WRITABLE_TITLE: &str = "Inbox can't save to its folder.";
+pub const NOT_WRITABLE_TITLE: &str = "Crypt can't save to its folder.";
 pub const CHECKING_MAIL: &str = "Checking your mail…";
-pub const CHECKING_MAIL_DETAIL: &str = concat!("Inbox found a problem with the mail on ", mac!(), " and is checking it. Your mail is safe with your accounts.");
+pub const CHECKING_MAIL_DETAIL: &str = concat!("Crypt found a problem with the mail on ", mac!(), " and is checking it. Your mail is safe with your accounts.");
 pub const START_AGAIN: &str = "Start Again";
 
 /// A Google account whose owner left the change permission unticked (the engine's
@@ -339,7 +339,6 @@ pub const DRAFT_OTHER_MISSING: &str = "The other version isn't here yet. Try aga
 
 /// C with no account that can send: Send is never offered while sending is off.
 pub const NO_ACCOUNT_SENDS: &str = crate::compose::CANT_SEND;
-pub const SWITCH_ON_SENDING: &str = "Switch on sending";
 /// Why one of an account's addresses can't be used in From (Settings' addresses; the engine's
 /// round-12 identity facts add the others: gone from the account, a failed check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,39 +374,35 @@ pub fn identity_check_failed(why: Option<&str>) -> &'static str {
 }
 /// Account.client_adoption held as keychainWouldAsk (the Mac agent's sentence): the account's
 /// saved sign-in needs macOS to ask once; Try again lets it (AdoptClientNow).
-pub const ADOPT_WOULD_ASK: &str = "Inbox couldn't use its saved sign-in without asking you.";
-pub const ADOPT_STILL: &str = "Inbox still couldn't use its saved sign-in. Try again and choose Allow when your Mac asks.";
+pub const ADOPT_WOULD_ASK: &str = "Crypt couldn't use its saved sign-in without asking you.";
+pub const ADOPT_STILL: &str = "Crypt still couldn't use its saved sign-in. Try again and choose Allow when your Mac asks.";
 /// A client's name refused (7W5, 7R3): the engine keeps names unique, nonblank, up to 100.
 pub const CLIENT_NAME_EMPTY: &str = "A client needs a name.";
 pub const CLIENT_NAME_LONG: &str = "A client's name can be up to 100 characters.";
 pub const CLIENT_NAME_TAKEN: &str = "Another client already has this name.";
-pub const CLIENT_NAME_REFUSED: &str = "Inbox couldn't use that name. Try another.";
+pub const CLIENT_NAME_REFUSED: &str = "Crypt couldn't use that name. Try another.";
 /// Adding an account, the client's name (made from the address) refused: Continue again makes
 /// another.
-pub const CLIENT_SAVE_REFUSED: &str = "Inbox couldn't keep this client. Try again.";
+pub const CLIENT_SAVE_REFUSED: &str = "Crypt couldn't keep this client. Try again.";
 /// An account that can't send from Inbox yet (IMAP: its outgoing server isn't set up).
-pub const NO_SMTP: &str = "Sending needs this account's outgoing mail server, which Inbox can't set up yet.";
-/// The send check, said before it's run: a test message is real mail. (Not "and removes it":
-/// the engine's RunSendCheck leaves the test in Sent and Inbox; asked of the engine.)
-pub const CHECK_SELF: &str = "This sends a test message from this account to itself.";
-pub const SENDING_ON: &str = "Sending is on.";
+pub const NO_SMTP: &str = "Sending needs this account's outgoing mail server, which Crypt can't set up yet.";
 
-pub const READ_ONLY: &str = "Inbox can read this account's mail but not change it.";
+pub const READ_ONLY: &str = "Crypt can read this account's mail but not change it.";
 /// Letting Inbox change an IMAP or Microsoft account's mail on its server (ConfigureImapWrites).
-pub const WRITES_ASK: &str = "Let Inbox change mail on this server?";
+pub const WRITES_ASK: &str = "Let Crypt change mail on this server?";
 pub const WRITES_WHAT: &str = "Archive, delete, star, mark read and move will change this account's mail on its server, as they do here. Nothing is deleted from the server that you didn't delete.";
-pub const WRITES_ON: &str = "Inbox can change this account's mail now.";
+pub const WRITES_ON: &str = "Crypt can change this account's mail now.";
 /// Allowed, but the server can't move mail between folders (no IMAP MOVE).
-pub const WRITES_NO_MOVE: &str = "Inbox can star and mark this account's mail read now. This server can't move mail between folders, so archiving, deleting and moving stay with your other mail app.";
-pub const NO_MOVE_SERVER: &str = "This server can't move mail between folders, so Inbox can't archive, delete or move this account's mail.";
+pub const WRITES_NO_MOVE: &str = "Crypt can star and mark this account's mail read now. This server can't move mail between folders, so archiving, deleting and moving stay with your other mail app.";
+pub const NO_MOVE_SERVER: &str = "This server can't move mail between folders, so Crypt can't archive, delete or move this account's mail.";
 /// Changes allowed, but the server names no Archive folder: archiving waits for the person's choice.
 pub const NO_FOLDER_TO_CHOOSE: &str = "This server has no folder of yours to use. Make one in your other mail app, then choose it here.";
 pub const CHOOSE_FOLDER: &str = "Choose a folder…";
-pub const NO_TRASH_FOLDER: &str = "Inbox doesn't know which folder is this account's Trash yet.";
-pub const NO_ARCHIVE_FOLDER: &str = "Inbox doesn't know which folder is this account's Archive yet.";
+pub const NO_TRASH_FOLDER: &str = "Crypt doesn't know which folder is this account's Trash yet.";
+pub const NO_ARCHIVE_FOLDER: &str = "Crypt doesn't know which folder is this account's Archive yet.";
 /// Google refused the account's refresh because its access ended (revoked, expired, a password
 /// change): the engine's grantEnded.
-pub const GRANT_ENDED: &str = "Google ended Inbox's access to this account, so it needs to be signed in again.";
+pub const GRANT_ENDED: &str = "Google ended Crypt's access to this account, so it needs to be signed in again.";
 /// Settings' addresses: the one new mail starts from (SetDefaultFrom).
 pub const MAKE_DEFAULT: &str = "Use for new mail";
 /// The server names no Archive or Trash folder: the person chooses one, once.
@@ -420,20 +415,20 @@ pub const ALLOW_CHANGES: &str = "Allow changes…";
 pub fn disk_full_detail(free: Option<&str>) -> String {
     let left = free.map(|f| fill(" (there's {free} free)", &[("free", f)])).unwrap_or_default();
     #[cfg(target_os = "windows")]
-    let detail = "Inbox needs some free space to open your mail{left}. Nothing was changed.\n\nEmpty the Recycle Bin or remove files you don't need, then open Inbox again.";
+    let detail = "Crypt needs some free space to open your mail{left}. Nothing was changed.\n\nEmpty the Recycle Bin or remove files you don't need, then open Crypt again.";
     #[cfg(not(target_os = "windows"))]
-    let detail = "Inbox needs some free space to open your mail{left}. Nothing was changed.\n\nEmpty the Trash or remove files you don't need, then open Inbox again.";
+    let detail = "Crypt needs some free space to open your mail{left}. Nothing was changed.\n\nEmpty the Trash or remove files you don't need, then open Crypt again.";
     fill(detail, &[("left", &left)])
 }
 
 /// Under NOT_WRITABLE_TITLE: which folder or file, and how to give Inbox back its access.
 pub fn not_writable_detail(at: &str) -> String {
     #[cfg(target_os = "macos")]
-    let detail = "macOS isn't letting Inbox write to {at}. Nothing was changed.\n\nIn the Finder, select it, choose File › Get Info, and under Sharing & Permissions give yourself Read & Write. Then open Inbox again.";
+    let detail = "macOS isn't letting Crypt write to {at}. Nothing was changed.\n\nIn the Finder, select it, choose File › Get Info, and under Sharing & Permissions give yourself Read & Write. Then open Crypt again.";
     #[cfg(target_os = "windows")]
-    let detail = "Windows isn't letting Inbox write to {at}. Nothing was changed.\n\nCheck the folder's permissions in File Explorer, then open Inbox again.";
+    let detail = "Windows isn't letting Crypt write to {at}. Nothing was changed.\n\nCheck the folder's permissions in File Explorer, then open Crypt again.";
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let detail = "The system isn't letting Inbox write to {at}. Nothing was changed.\n\nCheck that your user owns and can write to it, then open Inbox again.";
+    let detail = "The system isn't letting Crypt write to {at}. Nothing was changed.\n\nCheck that your user owns and can write to it, then open Crypt again.";
     fill(detail, &[("at", at)])
 }
 
@@ -447,9 +442,9 @@ pub fn damaged_detail(file: &str) -> String {
     fill(detail, &[("file", file)])
 }
 #[cfg(target_os = "macos")]
-pub const START_AGAIN_DETAIL: &str = "Start Again sets the damaged copy aside and opens Inbox empty: add your accounts and their mail downloads again. Drafts and messages waiting to send that were only on this Mac stay in the copy set aside.";
+pub const START_AGAIN_DETAIL: &str = "Start Again sets the damaged copy aside and opens Crypt empty: add your accounts and their mail downloads again. Drafts and messages waiting to send that were only on this Mac stay in the copy set aside.";
 #[cfg(not(target_os = "macos"))]
-pub const START_AGAIN_DETAIL: &str = "Start Again sets the damaged copy aside and opens Inbox empty: add your accounts and their mail downloads again. Drafts and messages waiting to send that were only on this computer stay in the copy set aside.";
+pub const START_AGAIN_DETAIL: &str = "Start Again sets the damaged copy aside and opens Crypt empty: add your accounts and their mail downloads again. Drafts and messages waiting to send that were only on this computer stay in the copy set aside.";
 
 // The system's own words for what Inbox asks it to do: its badge, its file browser and the
 // keychain that keeps its sign-ins.
@@ -472,19 +467,19 @@ pub const SHOW_IN_FILES: &str = "Show in Files";
 
 /// A fault view's words when the keychain can't be reached, and what to do about it.
 #[cfg(target_os = "macos")]
-pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Inbox couldn't reach the keychain.";
+pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Crypt couldn't reach the keychain.";
 #[cfg(target_arch = "wasm32")]
-pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Inbox couldn't reach your Mac's keychain.";
+pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Crypt couldn't reach your Mac's keychain.";
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Inbox couldn't reach Windows Credential Manager.";
+pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Crypt couldn't reach Windows Credential Manager.";
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "windows"))))]
-pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Inbox couldn't reach a system keyring.";
+pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Crypt couldn't reach a system keyring.";
 #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
-pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "Unlock it, or allow Inbox to use it, then open Inbox again.";
+pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "Unlock it, or allow Crypt to use it, then open Crypt again.";
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "Sign in to your Windows account or check Credential Manager, then open Inbox again.";
+pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "Sign in to your Windows account or check Credential Manager, then open Crypt again.";
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "windows"))))]
-pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "No Secret Service keyring is running (such as GNOME Keyring or KWallet). Start and unlock one, then open Inbox again.";
+pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "No Secret Service keyring is running (such as GNOME Keyring or KWallet). Start and unlock one, then open Crypt again.";
 
 // The composer's keys: the keycaps its buttons show, the same keys in a sentence, and the words a
 // screen reader says instead.
@@ -544,10 +539,11 @@ pub fn not_an_address(name: &str) -> String {
 }
 /// A subject as it's shown: without the characters that would turn its letters round (each
 /// replaced by one as long, so a search's marks still fall where they did), and said to be
-/// missing where it is.
+/// missing where there's nothing to read.
 pub fn subject(s: &str) -> String {
     let t = s.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case(NO_SUBJECT) {
+    let invisible = |c: char| c.is_whitespace() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    if t.is_empty() || t.eq_ignore_ascii_case(NO_SUBJECT) || t.chars().all(invisible) {
         return NO_SUBJECT.to_owned();
     }
     s.chars().map(|c| if matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { '\u{200b}' } else { c }).collect()
@@ -559,7 +555,7 @@ pub fn no_such_mailbox(folders: bool, name: &str) -> String {
 }
 /// A time typed for a reminder or send later that can't be read, or that has passed.
 pub fn not_a_time(typed: &str) -> String {
-    fill("“{typed}” isn't a time ahead that Inbox can read.", &[("typed", typed)])
+    fill("“{typed}” isn't a time ahead that Crypt can read.", &[("typed", typed)])
 }
 pub const SENDING_DONE: &str = "Sending, marked done";
 pub const TARGET_GONE: &str = "That conversation isn't here any more.";
@@ -746,13 +742,13 @@ pub fn delete_label_question(name: &str, impact: Option<(usize, usize, usize)>) 
 
 /// Said in the sidebar's foot while damage to the mail on this Mac waits for a restart to repair it.
 // Google sign-in with a client of the person's own (no app-wide client).
-pub const CLIENT_NEEDED: &str = "Inbox needs your own Google Cloud client to sign in: create one for a Desktop app, then paste its ID and secret here, or drop the file it downloads.";
+pub const CLIENT_NEEDED: &str = "Crypt needs your own Google Cloud client to sign in: create one for a Desktop app, then paste its ID and secret here, or drop the file it downloads.";
 pub const CLIENT_FILE: &str = "Choose the downloaded file…";
 pub const CLIENT_FILE_NOT: &str = "That isn't a client's download (client_secret….json).";
 pub const PASTE_INSTEAD: &str = "Paste the address instead";
 pub const PASTE_LINE: &str = "Once you've allowed access, copy the whole address from your browser's address bar and paste it here, even if its page didn't load.";
 /// The same step for a Microsoft address: the person's own app registration (its ID only).
-pub const MS_APP_NEEDED: &str = "Inbox needs your own Microsoft app registration to sign in: register one for any organizational directory and personal accounts, with http://localhost as a mobile and desktop redirect, then paste its Application (client) ID here.";
+pub const MS_APP_NEEDED: &str = "Crypt needs your own Microsoft app registration to sign in: register one for any organizational directory and personal accounts, with http://localhost as a mobile and desktop redirect, then paste its Application (client) ID here.";
 /// What a Microsoft sign-in or account problem's sentence leads to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MsNext {
@@ -775,11 +771,11 @@ pub fn ms_problem(reason: &str) -> Option<(&'static str, &'static [MsNext])> {
         "msWrongAccountType" => ("This app registration doesn't accept this kind of account. In Microsoft Entra, set its supported account types to any organizational directory and personal accounts, then sign in again.", &[Entra, New]),
         "msRedirectNotRegistered" => ("This app registration doesn't have http://localhost as a mobile and desktop redirect. Add it in Microsoft Entra, then sign in again.", &[Entra]),
         "msNotPublicClient" => ("This app registration has “Allow public client flows” turned off. Turn it on in Microsoft Entra, then sign in again.", &[Entra]),
-        "msDeclined" => ("Microsoft's page was left without allowing Inbox, so nothing was added. Sign in again to add it.", &[]),
-        "msImapRefused" => ("Microsoft didn't let Inbox read this mailbox: reading from other mail apps is turned off for it. An administrator turns it on in the Exchange admin center, under the mailbox's Email apps.", &[]),
-        "msNoBuiltInClient" => ("Inbox doesn't carry its own Microsoft app registration yet. Paste the Application (client) ID of yours.", &[New]),
+        "msDeclined" => ("Microsoft's page was left without allowing Crypt, so nothing was added. Sign in again to add it.", &[]),
+        "msImapRefused" => ("Microsoft didn't let Crypt read this mailbox: reading from other mail apps is turned off for it. An administrator turns it on in the Exchange admin center, under the mailbox's Email apps.", &[]),
+        "msNoBuiltInClient" => ("Crypt doesn't carry its own Microsoft app registration yet. Paste the Application (client) ID of yours.", &[New]),
         "msClientInvalid" => ("Microsoft doesn't know this Application (client) ID. Check it in Microsoft Entra, or paste another.", &[Entra, New]),
-        "msNoAddress" | "msNoRefreshToken" | "msRefused" => ("Microsoft's answer was missing something Inbox needs, so nothing was added. Try again.", &[]),
+        "msNoAddress" | "msNoRefreshToken" | "msRefused" => ("Microsoft's answer was missing something Crypt needs, so nothing was added. Try again.", &[]),
         _ => return None,
     })
 }
@@ -796,7 +792,7 @@ pub fn send_check_failed(why: &str) -> String {
 
 /// "Sign in again" on a Microsoft account: the engine adds Microsoft accounts but can't sign one
 /// in again yet.
-pub const MS_SIGN_IN_AGAIN: &str = "Inbox can't sign a Microsoft account in again yet. Remove it in Settings and add it again: its mail downloads again.";
+pub const MS_SIGN_IN_AGAIN: &str = "Crypt can't sign a Microsoft account in again yet. Remove it in Settings and add it again: its mail downloads again.";
 
 /// Why the send check didn't pass, from the engine's fault.
 pub fn send_check_why(f: inbox_api::Fault, server: &str, to: &str) -> String {
@@ -804,16 +800,16 @@ pub fn send_check_why(f: inbox_api::Fault, server: &str, to: &str) -> String {
     match f {
         // The engine couldn't read the server's answer (today's real-account failure): Inbox's
         // fault, not the person's settings.
-        Fault::Provider(p) if p.kind == FailureKind::InvalidResponse => fill("Inbox couldn't read {server}'s answer: that's a fault in Inbox, not in your settings.", &[("server", server)]),
+        Fault::Provider(p) if p.kind == FailureKind::InvalidResponse => fill("Crypt couldn't read {server}'s answer: that's a fault in Crypt, not in your settings.", &[("server", server)]),
         Fault::Provider(p) if p.reason == "deliveryNotConfirmed" => fill("The test message hasn't arrived in {to} yet. Try again in a minute.", &[("to", to)]),
         Fault::Provider(p) if matches!(p.reason, "submissionDisabled" | "msSmtpAuthDisabled" | "smtpAuthDisabled") => MS_SMTP_OFF.to_owned(),
         Fault::ServerRefused => fill("{server} didn't send the test message.", &[("server", server)]),
         // The check doesn't go again by itself: never "Inbox tries again".
         Fault::Provider(p) if matches!(p.kind, FailureKind::Unavailable | FailureKind::Refused) => fill("{server} isn't answering right now. Try again in a few minutes.", &[("server", server)]),
-        Fault::Provider(p) if p.kind == FailureKind::RateLimited => fill("{server} asked Inbox to slow down. Try again in a few minutes.", &[("server", server)]),
+        Fault::Provider(p) if p.kind == FailureKind::RateLimited => fill("{server} asked Crypt to slow down. Try again in a few minutes.", &[("server", server)]),
         Fault::Offline => "You're offline. Try again once you're connected.".to_owned(),
         Fault::AuthRequired => "The account needs to be signed in again first.".to_owned(),
-        Fault::RateLimited(_) => fill("{server} asked Inbox to slow down. Try again in a few minutes.", &[("server", server)]),
+        Fault::RateLimited(_) => fill("{server} asked Crypt to slow down. Try again in a few minutes.", &[("server", server)]),
         other => crate::mail::dir::sentence(other).to_owned(),
     }
 }
@@ -855,7 +851,7 @@ pub fn client_problem(reason: &str) -> Option<(&'static str, &'static [ClientNex
         "clientDisabled" => ("This client is turned off in Google Cloud. Turn it on, or use another client.", &[Choose, New]),
         "clientNotFound" => ("Google doesn't know this client anymore. Use another client.", &[Choose, New]),
         "clientInvalid" => ("Google stopped taking this client's secret. Add the client again with its new secret, then sign in again.", &[New, SignInAgain]),
-        "clientRemoved" => ("This account's client isn't in Inbox anymore. Choose another client for it.", &[Choose, New]),
+        "clientRemoved" => ("This account's client isn't in Crypt anymore. Choose another client for it.", &[Choose, New]),
         _ => return None,
     })
 }
@@ -864,8 +860,8 @@ pub const DOWNLOADING_ANYWAY: &str = "Downloading older mail on this connection.
 /// A failed sign-in's fault code (the engine's Fault::code()) as the first run says it.
 pub fn sign_in_fault(code: &str) -> Option<&'static str> {
     Some(match code {
-        "consentDenied" => "Inbox wasn't allowed on Google's page, so nothing was added.",
-        "readDenied" => "Google's page was left with nothing allowed, so Inbox can't read this mail.",
+        "consentDenied" => "Crypt wasn't allowed on Google's page, so nothing was added.",
+        "readDenied" => "Google's page was left with nothing allowed, so Crypt can't read this mail.",
         "offline" => concat!(mac!(This), " was offline."),
         "authRequired" => "The sign-in didn't come back from the browser.",
         "invalidResponse" => "Google's answer couldn't be read.",
@@ -873,15 +869,15 @@ pub fn sign_in_fault(code: &str) -> Option<&'static str> {
     })
 }
 
-pub const STORE_REPAIRING: &str = concat!("Inbox is repairing the mail on ", mac!(), ". Your mail is back in a moment.");
-pub const STORE_REFUSED: &str = concat!("Inbox couldn't repair the mail on ", mac!(), ". Quit and reopen Inbox", mac!(there), " to try again.");
+pub const STORE_REPAIRING: &str = concat!("Crypt is repairing the mail on ", mac!(), ". Your mail is back in a moment.");
+pub const STORE_REFUSED: &str = concat!("Crypt couldn't repair the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to try again.");
 pub const SIGN_IN_UNFINISHED: &str = "Signing in didn't finish";
-pub const STORE_UNREADABLE: &str = concat!("Inbox can't read the mail on ", mac!(), ". Quit and reopen Inbox", mac!(there), " to repair it.");
-pub const STORE_DAMAGED: &str = concat!("Inbox found a problem with the mail on ", mac!(), ". Quit and reopen Inbox", mac!(there), " to repair it.");
+pub const STORE_UNREADABLE: &str = concat!("Crypt can't read the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to repair it.");
+pub const STORE_DAMAGED: &str = concat!("Crypt found a problem with the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to repair it.");
 
 
 /// The quiet foot line while mail lost to a repair downloads again.
-pub const STORE_REDOWNLOADING: &str = concat!("Inbox repaired the mail on ", mac!(), " and is downloading some of it again.");
+pub const STORE_REDOWNLOADING: &str = concat!("Crypt repaired the mail on ", mac!(), " and is downloading some of it again.");
 
 /// The notice after a repair that couldn't keep something of the person's: what, by the
 /// tables the engine names. None when only Inbox's own bookkeeping was lost (nothing the
@@ -907,7 +903,7 @@ pub fn repair_lost<'a>(tables: impl Iterator<Item = &'a str>, resync: bool) -> O
     if what.is_empty() {
         return None;
     }
-    let template = if resync { concat!("Inbox repaired the mail on ", mac!(), " but couldn't recover {what}. Some mail is downloading again.") } else { concat!("Inbox repaired the mail on ", mac!(), " but couldn't recover {what}.") };
+    let template = if resync { concat!("Crypt repaired the mail on ", mac!(), " but couldn't recover {what}. Some mail is downloading again.") } else { concat!("Crypt repaired the mail on ", mac!(), " but couldn't recover {what}.") };
     Some(fill(template, &[("what", &list_or(&what))]))
 }
 
@@ -984,7 +980,7 @@ pub fn bulk_partly(did: &str, verb: &str, done: usize, missed: usize, names: &[S
 
 pub const RECONNECTING: &str = "Reconnecting…";
 pub const CONNECTING: &str = "Opening your mail…";
-pub const SERVICE_REFUSED: &str = concat!("Inbox can't reach its mail. Quit Inbox", mac!(on), " and open it again.");
+pub const SERVICE_REFUSED: &str = concat!("Crypt can't reach its mail. Quit Crypt", mac!(on), " and open it again.");
 pub const REMOTE_ACCESS: &str = "Remote access";
 pub const REMOTE_FACT: &str = "Anyone with the password or a connected device can read and send your mail.";
 /// Remote access's first time, `seconds` in, with what it met if it's trying again.
@@ -996,20 +992,20 @@ pub fn connecting(trouble: Option<&str>) -> String {
     trouble.map_or_else(|| "Connecting…".to_owned(), |t| format!("Connecting… {}", keeps_trying(t)))
 }
 fn keeps_trying(trouble: &str) -> String {
-    format!("{}. Inbox keeps trying.", trouble.trim().trim_end_matches('.'))
+    format!("{}. Crypt keeps trying.", trouble.trim().trim_end_matches('.'))
 }
 /// A link made with no address another device could open.
 #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
 pub const LINK_HERE_ONLY: &str = "This link works on this Mac only. With Remote access on, a new link works on other devices.";
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub const LINK_HERE_ONLY: &str = "This link works on this computer only. With Remote access on, a new link works on other devices.";
-pub const KEEP_RUNNING: &str = "Keep running after quitting Inbox";
+pub const KEEP_RUNNING: &str = "Keep running after quitting Crypt";
 pub const THIS_BROWSER: &str = "This browser";
 pub const SIGN_OUT: &str = "Sign out";
 /// Signing out needs the service: this browser is still signed in.
-pub const SIGN_OUT_FAILED: &str = "Inbox can't reach your Mac, so this browser is still signed in. Try again when it can.";
+pub const SIGN_OUT_FAILED: &str = "Crypt can't reach your Mac, so this browser is still signed in. Try again when it can.";
 /// The service is another version than the page, and the page couldn't get its own by itself.
-pub const UPDATED: &str = "Inbox was updated. Reload the page.";
+pub const UPDATED: &str = "Crypt was updated. Reload the page.";
 pub const CONNECT_DEVICE: &str = "Connect a device";
 pub const MAKE_LINK: &str = "Make link";
 pub const MAKING_LINK: &str = "Making link…";
@@ -1019,9 +1015,14 @@ pub const CODE_LABEL: &str = "QR code of the link";
 pub const NEW_PASSWORD: &str = "New password";
 pub const NEW_PASSWORD_ASK: &str = "Every device is signed out.";
 
-/// The service couldn't be started: what that means, and why.
+/// The service couldn't be started: what that means, and whether the disk is full.
 pub fn service_failed(why: &str) -> String {
-    fill("Inbox's background service couldn't start ({why}). Your mail is open in this window; it stops when you quit, and other devices can't reach it. Quit and open Inbox to try again.", &[("why", why.trim().trim_end_matches('.'))])
+    let start = if why.contains("No space left on device") || why.contains("os error 28") {
+        concat!("Crypt's background service couldn't start: there's no space left on ", mac!())
+    } else {
+        "Crypt's background service couldn't start"
+    };
+    fill("{start}. Your mail is open in this window; it stops when you quit, and other devices can't reach it. Quit and open Crypt to try again.", &[("start", start)])
 }
 
 /// Why remote access isn't on, with the service's reason when it gave one.
@@ -1056,9 +1057,9 @@ pub const ADD_A_MAC_HOW: &str = "On the other Mac, open Settings › Servers ›
 pub const INVITATION_EXPIRED: &str = "This invitation has expired.";
 pub const JOIN_A_MAC: &str = "Join another Mac";
 pub const INVITATION_FIELD: &str = "Invitation from your other Mac";
-pub const NOT_AN_INVITATION: &str = "That isn't an invitation from Inbox.";
+pub const NOT_AN_INVITATION: &str = "That isn't an invitation from Crypt.";
 pub const INVITATION_REFUSED: &str = "That invitation doesn't work anymore. Make a new one on your other Mac.";
-pub const NEEDS_UPDATE: &str = "Needs Inbox updated on this Mac to sync.";
+pub const NEEDS_UPDATE: &str = "Needs Crypt updated on this Mac to sync.";
 pub const CONNECT: &str = "Connect";
 pub const PAIRING_HERE: &str = "Check that {mac} shows this code.";
 pub const PAIRING_THERE: &str = "{mac} wants to connect. Check that it shows this code.";
@@ -1069,8 +1070,8 @@ pub const SIGN_IN: &str = "Sign in";
 pub const NOT_NOW: &str = "Not now";
 pub const YOUR_TAILNET: &str = "Your tailnet";
 pub const LOCAL_NETWORK: &str = "Local network";
-pub const SERVICE_ASK_FAILED: &str = "Inbox couldn't ask its service.";
-pub const SERVICE_UNREAD: &str = "Inbox's service gave an answer that couldn't be read.";
+pub const SERVICE_ASK_FAILED: &str = "Crypt couldn't ask its service.";
+pub const SERVICE_UNREAD: &str = "Crypt's service gave an answer that couldn't be read.";
 
 /// Where this Mac can be reached by the others.
 pub fn reachable(tailnet: bool, lan: bool) -> &'static str {
@@ -1121,7 +1122,7 @@ pub fn connected_by(mac: &str, seen: &str) -> String {
 }
 /// This app, among the devices.
 pub fn inbox_on(mac: &str) -> String {
-    fill("Inbox on {mac}", &[("mac", mac)])
+    fill("Crypt on {mac}", &[("mac", mac)])
 }
 /// A message another Mac is holding: it goes from there.
 /// A message handed to the Mac that fetches its account, which sends it.
@@ -1150,17 +1151,17 @@ pub fn refused(word: &str) -> String {
         "expired" => "That invitation has run out. Make a new one on your other Mac.",
         "used" => "That invitation was used already. Make a new one on your other Mac.",
         "declined" | "busy" => "Your other Mac didn't connect.",
-        "unreachable" => "Your other Mac can't be reached. Check that it's on, with Inbox open.",
-        "answer" => "Your other Mac gave an answer Inbox couldn't use. Update Inbox on both Macs, then try again.",
+        "unreachable" => "Your other Mac can't be reached. Check that it's on, with Crypt open.",
+        "answer" => "Your other Mac gave an answer Crypt couldn't use. Update Crypt on both Macs, then try again.",
         "already" => "This Mac is already with that Mac.",
         "in_another" => "This Mac is already with other Macs. Remove them here to join this one.",
         "problem" => "An account here is in the way. Look at the accounts again, then join.",
         "unsent_work" => "An account here has drafts, unsent mail or changes. Send or discard them first.",
         "not_reachable" => "Your other Macs can't reach this Mac. Turn on your tailnet under Change.",
-        "not_saved" => concat!("Inbox couldn't save this on ", mac!(), ". Nothing was changed."),
+        "not_saved" => concat!("Crypt couldn't save this on ", mac!(), ". Nothing was changed."),
         "other_computer" | "unreadable" => THIS_MAC_AGAIN,
         "copied" => "This is a copy of another Mac's mail, so it can't be with your other Macs.",
-        _ => "Inbox's service couldn't do that. Try again.",
+        _ => "Crypt's service couldn't do that. Try again.",
     }
     .to_owned()
 }
@@ -1202,7 +1203,9 @@ pub fn no_place(key: char) -> Option<&'static str> {
 // Settings › OpenCode: what leaves this Mac, and how it stands (the model and the free tier's
 // end are values, not words).
 pub const OPENCODE: &str = "OpenCode";
-pub const OPENCODE_SENDS: &str = "Sender, subject and the start of new mail go through OpenCode to the model you choose.";
+pub const OPENCODE_SENDS: &str = "Sender, subject and the start of new mail, and the rules you type, go through OpenCode to the model you choose.";
+/// What a question asked of the mail sends (know.rs), said beside it.
+pub const OPENCODE_ASKS: &str = "A question you ask in the command menu goes to OpenCode's default model with the few passages it finds. So do the words of a search that finds nothing.";
 pub const OPENCODE_NOT_RUNNING: &str = "OpenCode isn't running on this Mac.";
 pub const OPENCODE_OTHER: &str = "Use another server…";
 pub fn opencode_sorting(model: &str) -> String {
@@ -1219,3 +1222,120 @@ pub fn opencode_problem(problem: inbox_api::OpenCodeProblem) -> &'static str {
     }
 }
 
+// Send later from another Mac; follow-ups; mute and block.
+/// A scheduled message another Mac holds: it goes from there, and waits there while that Mac is
+/// off or asleep.
+pub fn scheduled_from(mac: &str, when: &str) -> String {
+    fill("Goes when {mac} is next awake after {when}", &[("mac", mac), ("when", when)])
+}
+/// Its name in the command menu (⌥⌘↩ in the composer).
+pub const SEND_LATER: &str = "Send later";
+/// "Remind me if no reply": the conversation comes back to the inbox at a time unless someone
+/// else writes in it first. Its command, the line under the subject while it waits and once it's
+/// back, and the notice when it's set or let go.
+pub const FOLLOW_UP: &str = "Remind me if no reply";
+pub const UNFOLLOW: &str = "Don't remind me if no reply";
+pub fn followup_waiting(when: &str) -> String {
+    fill("Back at {when} if no reply", &[("when", when)])
+}
+pub fn followup_back(since: &str) -> String {
+    fill("No reply since {since}", &[("since", since)])
+}
+pub const FOLLOWUP_OFF: &str = "It won't come back by itself.";
+pub const FOLLOWUP_FAILED: &str = "Couldn't set that reminder. Try again.";
+/// Mute and block: the commands, their notices, the reader's word and Settings' list.
+pub const MUTE: &str = "Mute";
+pub const UNMUTE: &str = "Unmute";
+pub const MUTED: &str = "Muted";
+pub const UNMUTED: &str = "Unmuted";
+pub fn block(name: &str) -> String {
+    fill("Block {name}", &[("name", name)])
+}
+pub fn unblock(name: &str) -> String {
+    fill("Unblock {name}", &[("name", name)])
+}
+pub fn blocked(name: &str) -> String {
+    fill("Blocked {name}", &[("name", name)])
+}
+pub fn unblocked(name: &str) -> String {
+    fill("Unblocked {name}", &[("name", name)])
+}
+pub const BLOCKED_SENDERS: &str = "Blocked senders";
+pub const UNBLOCK: &str = "Unblock";
+pub const QUIET_FAILED: &str = "Couldn't change that. Try again.";
+
+// Draft with OpenCode (write.rs): the command, the change line in the composer's foot, and what
+// it says when OpenCode wrote nothing (one sentence; the button beside it is the thing to do).
+pub const WRITE_DRAFT: &str = "Draft with OpenCode";
+pub const WRITE_ASK: &str = "Ask OpenCode for a change";
+pub const WRITE_SAY: &str = "Tell OpenCode what to say";
+pub const WRITING: &str = "Writing…";
+pub const WRITE_CONNECT: &str = "Connect…";
+pub const TRY_AGAIN: &str = "Try again";
+/// Settings › OpenCode: what a draft sends, said the same way whether it's on or off.
+pub const OPENCODE_DRAFTS: &str = "When you ask for a draft (⌘J), the conversation and a few messages you've sent go to OpenCode's default model, as do a message you open that asks you something and a couple of messages you've sent, for short replies.";
+pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> String {
+    match (problem, until) {
+        (inbox_api::WriteProblem::Off, _) => "OpenCode isn't connected.".to_owned(),
+        (inbox_api::WriteProblem::Away, _) => "OpenCode didn't answer.".to_owned(),
+        (inbox_api::WriteProblem::Limit, Some(time)) => fill("OpenCode's model is at its limit until {time}.", &[("time", time)]),
+        (inbox_api::WriteProblem::Limit, None) => "OpenCode's model is at its limit for now.".to_owned(),
+        (inbox_api::WriteProblem::Empty, _) => "OpenCode didn't write anything.".to_owned(),
+    }
+}
+
+// Reply chips (mail/chips.rs): the group's name, and each one's, as the menu and VoiceOver say it.
+pub const CHIPS: &str = "Short replies";
+pub fn chip_label(words: &str) -> String {
+    fill("Reply “{words}”", &[("words", words)])
+}
+
+// Snippets (snippets.rs): Settings › Snippets, the composer's offer, ⌘K.
+pub const SNIPPETS: &str = "Snippets";
+pub const NEW_SNIPPET: &str = "New snippet";
+pub const SNIPPET_UNNAMED: &str = "Unnamed snippet";
+pub const SNIPPET_NAME: &str = "Name";
+pub const SNIPPET_NAME_HINT: &str = "Name, as you'd type it after ;";
+pub const SNIPPET_TEXT: &str = "Snippet";
+pub const SNIPPET_TEXT_HINT: &str = "What it says. {first name} is the person you're writing to.";
+pub const SNIPPET_REMOVE: &str = "Remove";
+pub const SNIPPET_DONE: &str = "Done";
+pub fn insert_snippet(name: &str) -> String {
+    let name = name.trim();
+    fill("Insert snippet: {name}", &[("name", if name.is_empty() { SNIPPET_UNNAMED } else { name })])
+}
+
+// Settings › Agents: the person's own agents on this Mac, and what each may do.
+pub const AGENTS: &str = "Agents";
+pub const AGENTS_NOTE: &str = "Agents on this Mac can search, read, organize and draft your mail.";
+pub const CLAUDE_CODE: &str = "Claude Code";
+pub const COPY_SETUP: &str = "Copy setup";
+pub const COPIED: &str = "Copied";
+pub const CAN_SEND: &str = "Can send mail";
+pub const CAN_MANAGE: &str = "Can change setup";
+pub fn last_used(when: &str) -> String {
+    fill("Last used {when}", &[("when", when)])
+}
+
+// Settings › Agents: what runs when new mail comes in, and how each one's last run went.
+pub const HOOKS_HEADING: &str = "When mail comes in";
+pub const HOOK_RUNNING: &str = "Running";
+pub const HOOK_NOT_RUN: &str = "Hasn't run yet";
+pub const HOOK_OFF: &str = "Off";
+pub fn hook_ran(time: &str) -> String {
+    fill("Ran {time}", &[("time", time)])
+}
+pub fn hook_retrying(result: &str) -> String {
+    fill("Trying again soon · {result}", &[("result", result)])
+}
+pub fn hook_unsure(time: &str) -> String {
+    fill("Not sure it ran {time}", &[("time", time)])
+}
+pub fn hook_failed(time: &str, result: &str) -> String {
+    fill("Didn't run {time} · {result}", &[("time", time), ("result", result)])
+}
+
+/// The keyboard shortcuts sheet's name, and its command's (title case in native menus).
+pub const KEYBOARD_SHORTCUTS: &str = "Keyboard shortcuts";
+/// The command that forwards a message as an attached .eml file.
+pub const FORWARD_ATTACHMENT: &str = "Forward as attachment";

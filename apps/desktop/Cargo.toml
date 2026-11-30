@@ -40,6 +40,8 @@ jiff = "0.2"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-manual-roots", "http2"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-platform-verifier = "=0.7.1"
+# Links read as a browser reads them (the same parse the remote images' client uses).
+url = "=2.5.9"
 tokio = { version = "=1.54.1", features = ["rt", "sync", "time"] }
 # A pairing link as a QR code (Settings › Remote access).
 qrcode = { version = "=0.14.1", default-features = false }

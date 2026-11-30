@@ -273,6 +273,14 @@ pub fn configure_detached(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+/// For a GUI program run from a terminal to print and exit (`inbox --version`): attaches to the
+/// console of the process that started it, so what it prints reaches that terminal. Output that
+/// already goes to a pipe or a file is left as it is. A no-op off Windows, and with no such console.
+pub fn attach_parent_console() {
+    #[cfg(target_os = "windows")]
+    win_proc::attach_parent_console();
+}
+
 /// Spawns a detached helper that waits for `wait_pid` to exit, then launches `exe`.
 pub fn spawn_reopen(exe: &Path, wait_pid: u32) {
     #[cfg(target_os = "windows")]

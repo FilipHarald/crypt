@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build, verify and package the unsigned Linux deliverables, a .deb and an AppImage. Never starts
+# Build, verify and package the unsigned Linux deliverables. Never starts
 # the desktop app.
 set -euo pipefail
 export LC_ALL=C
@@ -133,13 +133,13 @@ ldd_summary "$gui"
 ldd_summary "$cli"
 
 for icon in 192 512; do
-    [ -f "$root/apps/web/site/icons/icon-$icon.png" ] || die "Missing icon: apps/web/site/icons/icon-$icon.png"
+    [ -f "$root/apps/desktop/assets/Inbox-$icon.png" ] || die "Missing icon: apps/desktop/assets/Inbox-$icon.png"
 done
 desktop="$stage/ly.anoma.inbox.desktop"
 cat > "$desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Inbox
+Name=Crypt
 Exec=inbox %u
 Icon=ly.anoma.inbox
 Categories=Network;Email;
@@ -168,8 +168,8 @@ install -d -m 755 "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/applications" \
     "$pkg/usr/share/icons/hicolor/512x512/apps" "$pkg/usr/share/icons/hicolor/192x192/apps"
 install -m 755 "$gui" "$pkg/usr/bin/inbox"
 install -m 755 "$cli" "$pkg/usr/bin/inboxctl"
-install -m 644 "$root/apps/web/site/icons/icon-512.png" "$pkg/usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png"
-install -m 644 "$root/apps/web/site/icons/icon-192.png" "$pkg/usr/share/icons/hicolor/192x192/apps/ly.anoma.inbox.png"
+install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$pkg/usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png"
+install -m 644 "$root/apps/desktop/assets/Inbox-192.png" "$pkg/usr/share/icons/hicolor/192x192/apps/ly.anoma.inbox.png"
 install -m 644 "$desktop_deb" "$pkg/usr/share/applications/ly.anoma.inbox.desktop"
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: inbox
@@ -177,9 +177,9 @@ Version: $version
 Section: mail
 Priority: optional
 Architecture: $deb_arch
-Maintainer: Inbox <inbox@anoma.ly>
+Maintainer: Crypt <inbox@anoma.ly>
 Depends: libc6, libfontconfig1, libvulkan1 | libgl1, libxkbcommon0, xdg-utils
-Description: Inbox desktop email client
+Description: Crypt desktop email client
 EOF
 cat > "$pkg/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
@@ -204,9 +204,9 @@ appdir="$stage/Inbox.AppDir"
 install -d -m 755 "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/512x512/apps"
 install -m 755 "$gui" "$appdir/usr/bin/inbox"
 install -m 755 "$cli" "$appdir/usr/bin/inboxctl"
-install -m 644 "$root/apps/web/site/icons/icon-512.png" "$appdir/ly.anoma.inbox.png"
+install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$appdir/ly.anoma.inbox.png"
 ln -s ly.anoma.inbox.png "$appdir/.DirIcon"
-install -m 644 "$root/apps/web/site/icons/icon-512.png" "$appdir/usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png"
+install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$appdir/usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png"
 install -m 644 "$desktop" "$appdir/ly.anoma.inbox.desktop"
 install -m 644 "$desktop" "$appdir/usr/share/applications/ly.anoma.inbox.desktop"
 cat > "$appdir/AppRun" <<'EOF'
@@ -263,12 +263,12 @@ static int payload_offset(const char *self, uint64_t *offset) {
     if (fstat(fd, &st) < 0) { int e = errno; close(fd); errno = e; return complain(self); }
     if (st.st_size < (off_t)sizeof trailer || pread(fd, trailer, sizeof trailer, st.st_size - (off_t)sizeof trailer) != (ssize_t)sizeof trailer) {
         close(fd);
-        fprintf(stderr, "inbox: %s is not an Inbox AppImage\n", self);
+        fprintf(stderr, "inbox: %s is not a Crypt AppImage\n", self);
         return 1;
     }
     if (memcmp(trailer + 8, magic, 8) != 0) {
         close(fd);
-        fprintf(stderr, "inbox: %s is not an Inbox AppImage\n", self);
+        fprintf(stderr, "inbox: %s is not a Crypt AppImage\n", self);
         return 1;
     }
     *offset = 0;
@@ -397,7 +397,7 @@ static int run_cached(const char *self, uint64_t offset, char **argv) {
     } else {
         struct stat st;
         if (lstat(dir, &st) == 0) {
-            fprintf(stderr, "inbox: %s exists and is not an extraction Inbox made; remove it\n", dir);
+            fprintf(stderr, "inbox: %s exists and is not an extraction Crypt made; remove it\n", dir);
             return 1;
         }
     }
@@ -425,7 +425,7 @@ static int run_once(const char *self, uint64_t offset, char **argv) {
     pid_t pid = fork();
     if (pid < 0) {
         remove_tree(dir);
-        return complain("cannot start Inbox");
+        return complain("cannot start Crypt");
     }
     if (pid == 0) {
         exec_appdir(dir, self, argv + 1);
@@ -434,7 +434,7 @@ static int run_once(const char *self, uint64_t offset, char **argv) {
     int status;
     if (waitpid(pid, &status, 0) < 0) {
         remove_tree(dir);
-        return complain("cannot wait for Inbox");
+        return complain("cannot wait for Crypt");
     }
     remove_tree(dir);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
@@ -500,3 +500,37 @@ cmp -s "$gui" "$stage/extract/squashfs-root/usr/bin/inbox" || die 'The AppImage 
 printf 'Deb: %s (%s bytes)\n' "$deb" "$(stat -c %s "$deb")"
 printf 'AppImage: %s (%s bytes)\n' "$appimage" "$(stat -c %s "$appimage")"
 sha256sum "$deb" "$appimage"
+
+archive="$target/dist/Inbox-${version}-${arch}.tar.gz"
+tar -czf "$archive" -C "$appdir" --transform='s,^,inbox/,' \
+    usr/bin/{inbox,inboxctl} usr/share/applications/ly.anoma.inbox.desktop \
+    usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png
+sha256sum "$archive"
+
+if command -v rpmbuild >/dev/null; then
+    cat > "$stage/inbox.spec" <<'EOF'
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%global _build_id_links none
+Name: inbox
+Version: %{inbox_version}
+Release: 1
+Summary: Crypt desktop email client
+License: MIT
+Requires: glibc, fontconfig, (vulkan-loader or libglvnd-glx), libxkbcommon, xdg-utils
+%description
+Crypt desktop email client.
+%install
+mkdir -p "%{buildroot}"
+cp -a "%{inbox_pkg}/usr" "%{buildroot}/"
+%files
+/usr/bin/inbox
+/usr/bin/inboxctl
+/usr/share/applications/ly.anoma.inbox.desktop
+/usr/share/icons/hicolor/*/apps/ly.anoma.inbox.png
+EOF
+    rpmbuild -bb --define "_topdir $stage/rpmbuild" --define "_rpmdir $target/dist" \
+        --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' \
+        --define "inbox_version $version" --define "inbox_pkg $pkg" "$stage/inbox.spec"
+    sha256sum "$target/dist/inbox-$version-1.$arch.rpm"
+fi

@@ -16,6 +16,21 @@ pub mod shield;
 pub mod person;
 pub mod pick;
 pub mod strip;
+mod followup;
+pub mod quiet;
+pub mod know;
+pub mod natural;
+mod chips;
+mod snippets;
+pub mod rules;
+pub mod splits;
+pub mod glance;
+pub mod smart;
+pub mod trackers;
+pub mod browse;
+pub mod unsub;
+pub mod clean;
+pub mod screen;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -109,6 +124,10 @@ pub enum Overlay {
     /// `stale`: the count was asked while changes to this label were still on their way (the
     /// engine counts what's stored), so it isn't said; asked again once they're done.
     DeleteLabel { account: String, label: String, name: String, impact: Option<(usize, usize, usize)>, stale: bool },
+    /// The rule sheet (`rules::Sheet`), from Settings (Escape goes back there) or the command menu.
+    Rule { from_settings: bool },
+    /// The keyboard shortcuts sheet (?), read from the commands table.
+    Shortcuts,
 }
 
 /// A Gmail label change for the engine (round 5), run by the app.
@@ -184,6 +203,9 @@ pub struct LabelFold {
     /// Labels gone to lately, newest first (at most sixteen).
     #[serde(default)]
     pub visits: Vec<String>,
+    /// The person's own splits (saved searches as tabs), in the order made.
+    #[serde(default)]
+    pub splits: Vec<splits::Saved>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,9 +299,8 @@ pub enum UndoRef {
     GoOn(Item),
     /// A label made, renamed or deleted: the engine's UndoLabel id.
     Label(i64),
-    /// No undo: sending isn't switched on for this account, and the notice switches it on here
-    /// (the send check), then opens the composer that was asked for.
-    SwitchOn { account: String, then: crate::compose::Mode, thread: Option<Key> },
+    /// One of the person's own splits removed: Undo puts it back (mail/splits.rs).
+    Split(u64),
 }
 
 /// A mail action the session can still take back: Z undoes the newest first, whichever
@@ -289,6 +310,8 @@ struct Undoable {
     undo: UndoRef,
     /// The action itself, so Redo can do it again (None for what can't be redone).
     again: Option<Act>,
+    /// A rule made with it, a mute or a block (mail/quiet.rs): Redo makes it with the move.
+    quiet: Option<quiet::QuietAct>,
     /// Whether it showed in the list at once (an edit), rather than only on its server.
     local: bool,
     /// What its notice said ("Archived"), and the conversation's subject.
@@ -364,6 +387,15 @@ pub enum ComposeAct {
     SendLater(i64),
     SendNow(u64),
     Unschedule(u64),
+    /// Remind me if no reply at this time, or not anymore: the message being written's, else the
+    /// cursor's conversation (app/followup.rs).
+    FollowUp(Option<i64>),
+    /// Draft with OpenCode (write.rs).
+    Write(crate::write::Act),
+    /// A reply chip's words, in the reply just opened (chips.rs).
+    Chip(String),
+    /// Snippets (parts/snippets.rs).
+    Snippet(crate::parts::snippets::Act),
 }
 
 /// Bumped when the part of the state they name changes, for views to version what they build.
@@ -394,8 +426,6 @@ pub enum FocusTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Save,
-    /// Switch on sending for an account from the notice, then open this composer.
-    SwitchOnSending { account: String, then: crate::compose::Mode, thread: Option<Key> },
     /// The store repair's notice was read (or there was nothing to say): DismissRepair.
     DismissRepair,
     /// Older mail on a metered or Low Data Mode path anyway, this session, or not.
@@ -413,6 +443,8 @@ pub enum Effect {
     SelectFind,
     /// Scroll the drawer's row into view.
     RevealNav(usize),
+    /// Scroll the tabs row so the tab with this key shows whole.
+    RevealTab(String),
     /// A fresh search's results start at their top.
     FindTop,
     /// Scroll the reader to this message.
@@ -478,6 +510,12 @@ pub enum Effect {
     /// A pane's width changed by keys or the command menu.
     /// Continue a server draft (a Drafts row the app didn't write) in the composer.
     ContinueDraft { account: String, entry: String, conversation: Option<String>, had_text: bool },
+    /// A mute or a block for the engine (mail/quiet.rs).
+    Quiet(quiet::QuietAct),
+    /// A contributed command (contributed.rs) on these conversations: the app runs it.
+    Contributed(String, Vec<Key>),
+    /// The new message just opened takes this original as an attached file (native/forward_attachment.rs).
+    ForwardAttachment(crate::native::forward_attachment::Target),
 }
 
 /// What to do with a stored draft (from the Drafts list).
@@ -612,8 +650,6 @@ pub enum Event {
     AllowChanges(String),
     /// Reply, reply all, forward (the open conversation or the cursor's) or a new message.
     Compose(crate::compose::Mode),
-    /// The notice's "Switch on sending".
-    SwitchOnSending { account: String, then: crate::compose::Mode, thread: Option<Key> },
     SendMessage,
     DiscardDraft,
     CheckAgain(u64),
@@ -799,6 +835,46 @@ pub enum Event {
     TogglePlainOf(String),
     /// Open this message's HTML in the browser.
     OpenInBrowserOf(String),
+    /// "Remind me if no reply" at this time: the message being written, else the cursor's
+    /// conversation (ComposeAct::FollowUp; the mail model keeps what the engine answers).
+    FollowUp(i64),
+    /// Not anymore (the same).
+    Unfollow,
+    /// Mute the cursor's conversation, or Unmute it (mail/quiet.rs).
+    Mute(bool),
+    /// Block the cursor's conversation's sender, or Unblock them.
+    Block(bool),
+    /// Settings' Unblock, by address.
+    Unblock(String),
+    /// Knowing the mail (know.rs): a question asked in the command menu.
+    Know(know::KnowEvent),
+    /// Draft with OpenCode (write.rs): ⌘J, and the change line's own keys.
+    Write(crate::write::Act),
+    /// Reply with the open conversation's nth reply chip (chips.rs): 1, 2, 3 or a press.
+    Chip(usize),
+    /// A snippet put in the message, or Settings › Snippets changed (parts/snippets.rs).
+    Snippet(crate::parts::snippets::Act),
+    /// Autopilot rules: Settings › Rules and the rule sheet (mail/rules.rs).
+    Rule(rules::Act),
+    /// One of the person's own splits (mail/splits.rs).
+    Split(splits::Act),
+    /// A smart card's button, a row's Copy code, the command menu's (mail/smart.rs).
+    Glance(smart::Act),
+    /// A contributed command (contributed.rs) by its id, on the picks, else the conversation in
+    /// question.
+    Contributed(String),
+    /// The attachment browser (browse.rs).
+    Files(browse::Act),
+    /// The keyboard shortcuts sheet (?), opened or closed.
+    ToggleShortcuts,
+    /// A new message with the original attached, as Save Original… would save it.
+    ForwardAttachment,
+    /// Open the list's unsubscribe page in the browser rather than have OpenCode finish it.
+    UnsubscribePage(String),
+    /// Cleanup's own (`clean`).
+    Clean(clean::Act),
+    /// The screener's own (`screen`).
+    Screen(screen::Act),
 }
 
 /// What the reader's attachment events need of a file.
@@ -873,6 +949,19 @@ pub enum Req {
     RespondInvitation { key: Key, message: String, uid: String, answer: invite::Partstat },
     AllowImages { sender: String, account: Option<String> },
     ForbidImages { sender: String },
+    /// Knowing the mail (know.rs): a question asked of it.
+    Know(inbox_api::know::Know),
+    /// How many conversations in a scope match one of the person's splits and are unread.
+    SplitCount { id: String, scope: String, text: String },
+    /// A page of every file in some mail, or the right column's count (browse.rs).
+    Files(browse::Ask),
+    /// Cleanup's groups (`clean`).
+    SenderGroups,
+    /// Cleanup's keep, and taking it back; the screener's yes and no.
+    SenderChoice { account: String, sender: String, choice: Option<inbox_api::SenderChoiceKind> },
+    /// The screener: how it stands, and on or off (`screen`).
+    ScreenedSenders,
+    Screener { on: bool },
 }
 
 /// What the engine told the app about its mail.
@@ -1474,6 +1563,8 @@ pub enum UnsubWay {
     Mail,
     /// Only a page: opened in the browser, where the person finishes it.
     Page(String),
+    /// Only a page, and OpenCode is connected: its agent opens it in a browser and finishes it.
+    Agent(String),
 }
 
 /// Where unsubscribing from a message's list stands this session. Only the engine's answer
@@ -1518,6 +1609,8 @@ fn unsub_failure(f: &Fault, how: inbox_api::UnsubscribeHow) -> String {
     match f {
         Fault::Provider(p) if p.reason == "sendCheckRequired" => "Unsubscribing isn't switched on yet for this account: it needs sending to be set up.".to_owned(),
         Fault::Provider(p) if p.reason == "unsubscribeRefused" => "The list didn't accept the unsubscribe. Nothing changed.".to_owned(),
+        Fault::Provider(p) if let Some(why) = unsub::agent_failure(p.reason) => why.to_owned(),
+        Fault::Busy if how == inbox_api::UnsubscribeHow::Agent => unsub::AGENT_BUSY.to_owned(),
         Fault::Offline => "Couldn't unsubscribe: you're offline. Nothing was sent.".to_owned(),
         _ if how == inbox_api::UnsubscribeHow::Mail => format!("Couldn't send the unsubscribe message. {}", dir::sentence(f.clone())),
         _ => format!("Couldn't unsubscribe. {}", dir::sentence(f.clone())),
@@ -1529,6 +1622,8 @@ fn unsub_failure(f: &Fault, how: inbox_api::UnsubscribeHow) -> String {
 pub enum Arrive {
     Newest,
     Matching(String),
+    /// This message (the attachment browser's O).
+    Message(String),
 }
 
 /// Why mail can't be downloaded now (`Mail::account_trouble`).
@@ -1745,11 +1840,13 @@ pub struct Finder {
     gone: Vec<(usize, inbox_api::SearchHit)>,
     /// The first page's top results (kept by key: one taken out doesn't promote another).
     top: Vec<Key>,
+    /// One of the person's own splits, shown in the list's place (mail/splits.rs).
+    pub split: Option<String>,
 }
 
 impl Finder {
     fn new(query: String, before: Selection) -> Finder {
-        Finder { query, everywhere: false, hits: Vec::new(), answered: String::new(), total: 0, more: false, next: None, indexing: 0, stale: false, pick: 0, in_field: true, everywhere_answered: false, generation: 0, touched: Default::default(), hushed: None, paging: false, before, gone: Vec::new(), top: Vec::new() }
+        Finder { query, everywhere: false, hits: Vec::new(), answered: String::new(), total: 0, more: false, next: None, indexing: 0, stale: false, pick: 0, in_field: true, everywhere_answered: false, generation: 0, touched: Default::default(), hushed: None, paging: false, before, gone: Vec::new(), top: Vec::new(), split: None }
     }
 }
 
@@ -2230,6 +2327,8 @@ pub struct Mail {
     stepped_at: f64,
     /// The right column's person.
     who: person::Person,
+    /// The attachment browser (browse.rs).
+    browse: browse::Browse,
     /// The inbox last on screen: where a split's tab goes from a pinned label.
     home: MailScope,
     /// The first recipient of the message being written.
@@ -2333,6 +2432,24 @@ pub struct Mail {
     pick_rev: u64,
     /// The clock as of the last step, for notices raised as a list lands.
     last_now: f64,
+    /// "Remind me if no reply": the engine's, waiting and back (mail/followup.rs).
+    followups: Vec<inbox_api::followup::FollowUp>,
+    /// Muted conversations and blocked senders: the engine's (mail/quiet.rs).
+    quiet: inbox_api::quiet::Quiet,
+    /// A question asked in the command menu, and its answer (know.rs).
+    know: know::Know,
+    /// Reply chips for the open conversation's newest message (chips.rs).
+    chips: chips::Chips,
+    /// Settings › Rules and the rule sheet (`rules`).
+    rules: rules::Rules,
+    /// The person's own splits' counts and undos (mail/splits.rs).
+    own: splits::Own,
+    /// Unsubscribing's ladder beyond each message's state (`unsub`).
+    ladder: unsub::Ladder,
+    /// Cleanup, on the list's place (`clean`).
+    clean: clean::Clean,
+    /// The screener (`screen`).
+    screen: screen::Screen,
 }
 
 impl Mail {
@@ -2487,6 +2604,7 @@ impl Mail {
             hover_at: None,
             stepped_at: f64::NEG_INFINITY,
             who: person::Person::default(),
+            browse: browse::Browse::default(),
             home: MailScope::Inboxes,
             writing_to: None,
             opened_from: None,
@@ -2535,6 +2653,15 @@ impl Mail {
             pick_all: false,
             pick_rev: 0,
             last_now: 0.0,
+            followups: Vec::new(),
+            quiet: inbox_api::quiet::Quiet::default(),
+            know: know::Know::default(),
+            chips: chips::Chips::default(),
+            rules: rules::Rules::default(),
+            own: Default::default(),
+            ladder: unsub::Ladder::default(),
+            clean: clean::Clean::default(),
+            screen: screen::Screen::default(),
         }
         .homed()
     }
@@ -2913,7 +3040,7 @@ impl Mail {
         if f.hushed.as_deref() == Some(f.query.as_str()) {
             return None;
         }
-        find::suggestions(&f.query, &self.people, &self.label_names())
+        find::suggestions(&f.query, &self.people, &self.label_names()).or_else(|| self.natural_suggestion(&f.query))
     }
 
     /// The search words the engine would quietly ignore, and why.
@@ -3149,6 +3276,9 @@ impl Mail {
 
     /// The name of the list on screen: the split's, or the place's.
     pub fn list_name(&self) -> String {
+        if let Some(s) = self.split_shown() {
+            return s.name.clone();
+        }
         match self.splits().into_iter().find(|s| s.active) {
             Some(s) => s.name.to_owned(),
             None => self.title(),
@@ -3187,10 +3317,20 @@ impl Mail {
     pub fn set_microsoft(&mut self, ids: Vec<String>) {
         self.microsoft = ids;
     }
-    /// An account whose sending a send check switches on: Google, or a Microsoft account (IMAP
-    /// and SMTP with the same sign-in).
+    /// An account whose sending needs nothing more than its sign-in: Google, or a Microsoft
+    /// account (IMAP and SMTP with the same sign-in). Another IMAP account needs its outgoing
+    /// server, which the engine sets up as it is added.
     pub fn checks_sending(&self, a: &inbox_api::Account) -> bool {
         a.info.kind == "google" || self.is_microsoft(&a.info.id)
+    }
+    /// Why this account can't send yet, where the person asked to write: why its send check
+    /// (the engine runs it by itself) didn't pass, or what it lacks.
+    pub fn cant_send(&self, a: &inbox_api::Account) -> String {
+        match a.send_check_failed {
+            Some(f) => crate::words::send_check_failed(&crate::words::send_check_why(f, crate::words::server_of(a), &a.info.name)),
+            None if self.checks_sending(a) => crate::compose::CANT_SEND.to_owned(),
+            None => crate::words::NO_SMTP.to_owned(),
+        }
     }
     /// A Microsoft account this app added (the engine calls it IMAP).
     pub fn is_microsoft(&self, id: &str) -> bool {
@@ -3387,6 +3527,7 @@ impl Mail {
             // reader keeps what it last knew, so its title and actions stay.
             .or_else(|| self.reader.summary.as_ref().filter(|s| s.key == *key))
             .or_else(|| self.person_summary(key))
+            .or_else(|| self.know_summary(key))
     }
 
     /// A name for an address that came without one: the same address with its name elsewhere in
@@ -3853,15 +3994,36 @@ impl Mail {
     pub fn unsubscribe_of(&self, id: &str) -> Option<UnsubWay> {
         let page = self.reader.page.as_ref()?;
         let m = page.messages.iter().find(|m| m.header.id == id)?;
-        let u = m.header.unsubscribe.as_ref()?;
-        let sends = self.dir.account(&page.key.account).is_some_and(|a| a.info.kind != "synthetic" && crate::compose::can_account(a) == crate::compose::Can::Yes);
-        if sends && u.one_click && !u.https.is_empty() {
+        self.unsub_way(&page.key.account, id, m.header.unsubscribe.as_ref()?)
+    }
+    /// The ladder for message `id` of `account` with these List-Unsubscribe facts (the reader's,
+    /// and Cleanup's rows).
+    pub fn unsub_way(&self, account: &str, id: &str, u: &inbox_api::Unsubscribe) -> Option<UnsubWay> {
+        let sends = self.dir.account(account).is_some_and(|a| a.info.kind != "synthetic" && crate::compose::can_account(a) == crate::compose::Can::Yes);
+        // A way that didn't work this session isn't offered again: the ones below it are.
+        let below = |rank: u8| self.ladder.stepped.get(id).is_none_or(|failed| rank > *failed);
+        if sends && u.one_click && !u.https.is_empty() && below(0) {
             Some(UnsubWay::OneClick)
-        } else if sends && !u.mailto.is_empty() {
+        } else if sends && !u.mailto.is_empty() && below(1) {
             Some(UnsubWay::Mail)
+        } else if self.agent_connected() && below(2)
+            && let Some(h) = u.https.first()
+        {
+            Some(UnsubWay::Agent(h.clone()))
         } else {
             u.https.first().map(|h| UnsubWay::Page(h.clone()))
         }
+    }
+    /// OpenCode is connected on the server (Settings › OpenCode): its agent can unsubscribe.
+    pub fn agent_connected(&self) -> bool {
+        self.opencode.status.as_ref().is_some_and(|s| s.on)
+    }
+    /// The person said yes to OpenCode's agent unsubscribing once (kept with the frame).
+    pub fn agent_unsub_ok(&self) -> bool {
+        self.ladder.agent_ok
+    }
+    pub fn set_agent_unsub_ok(&mut self, on: bool) {
+        self.ladder.agent_ok = on;
     }
     /// Where unsubscribing from message `id`'s list stands: this session's, else Done when the
     /// engine remembers a finished unsubscribe from the list (across relaunches).
@@ -4296,6 +4458,7 @@ impl Mail {
     fn arrival_target(&self, page: &ReaderPage, a: &Arrive) -> Option<String> {
         match a {
             Arrive::Newest => page.messages.last().map(|m| m.header.id.clone()),
+            Arrive::Message(id) => page.messages.iter().any(|m| m.header.id == *id).then(|| id.clone()),
             Arrive::Matching(q) => {
                 // Words are found in the text and the sender; "from:" only in the sender (the
                 // engine's per-operator marks, round 5).
@@ -4392,10 +4555,20 @@ impl Mail {
         if let Some(found) = commands::date_matches(self, query) {
             return found;
         }
+        // Before Remind me's: its verb starts the same.
+        if let Some(found) = commands::followup_matches(self, query) {
+            return found;
+        }
         if let Some(found) = commands::remind_matches(self, query) {
             return found;
         }
+        if let Some(found) = commands::later_matches(self, query) {
+            return found;
+        }
         if let Some(found) = commands::label_matches(self, query) {
+            return found;
+        }
+        if let Some(found) = self.split_rename_matches(query) {
             return found;
         }
         let mut out = commands::filter(self.commands(), query);
@@ -4403,7 +4576,14 @@ impl Mail {
         let mut mail = self.named_mail();
         let at = if mail.is_empty() { out.len() } else { commands::called(&out, query, self.names_someone()) };
         mail.extend(commands::mail_matches(self, query));
+        mail.extend(self.new_split_row(query));
         out.splice(at..at, mail);
+        self.know_commands(query, &mut out);
+        // Words that read as a rule: "New rule: …" first (mail/rules.rs). A question that doesn't
+        // read as a whole rule ("when is the party?") keeps asking first (know.rs), the rule last.
+        let reading = inbox_api::rules::read(query.trim());
+        let at = if know::is_question(query) && (reading.when.is_empty() || reading.then.is_empty()) { out.len() } else { 0 };
+        out.splice(at..at, rules::typed(query));
         out
     }
 
@@ -4422,6 +4602,7 @@ impl Mail {
     pub fn can_go_back(&self) -> bool {
         // Searching: Escape goes back to where the person was.
         self.finder.is_some()
+            || self.browse.place.is_some()
             || self.sched_open()
             || matches!(self.selection, Selection::Reading { focus: Focus::Reader, .. })
             || matches!(self.selection, Selection::Reading { .. })
@@ -4955,6 +5136,8 @@ impl Mail {
             out.push(Req::SearchMail { text, scope, after });
         }
         out.extend(self.person_request());
+        out.extend(self.know_request());
+        out.extend(self.browse_requests());
         if std::mem::take(&mut self.want_close) {
             out.push(Req::CloseReader);
         }
@@ -4991,6 +5174,7 @@ impl Mail {
         out.extend(asks.into_iter().map(Req::Attachment));
         out.extend(cancels.into_iter().map(Req::CancelAttachment));
         out.append(&mut self.unsub_asks);
+        out.extend(self.split_asks());
         out
     }
 
@@ -5099,13 +5283,15 @@ impl Mail {
             }
             Req::CloseReader => self.want_close = true,
             Req::Person { address, to } => self.person_answer(address, to, None),
+            Req::Know(k) => self.know_unsent(k),
             Req::DraftRows { .. } => {
                 self.draft_rows_busy = false;
                 self.want_draft_rows = true;
             }
             Req::Attachment(a) => self.files.unsent(a),
             Req::CancelAttachment(_) => {}
-            r @ (Req::Unsubscribe { .. } | Req::AllowImages { .. } | Req::ForbidImages { .. } | Req::Invitation { .. } | Req::RespondInvitation { .. }) => self.unsub_asks.push(r),
+            Req::Files(a) => self.browse_unsent(a),
+            r @ (Req::Unsubscribe { .. } | Req::AllowImages { .. } | Req::ForbidImages { .. } | Req::Invitation { .. } | Req::RespondInvitation { .. } | Req::SenderGroups | Req::SenderChoice { .. } | Req::ScreenedSenders | Req::Screener { .. }) => self.unsub_asks.push(r),
             Req::Ahead { .. } => self.ahead.asking = None,
             Req::AheadBody { key, message } => {
                 self.ahead.asking_body.retain(|(k, m)| !(*k == key && *m == message));
@@ -5115,6 +5301,7 @@ impl Mail {
                 self.scopes_sent.remove(&account);
                 self.want_scopes.push((account, scope));
             }
+            Req::SplitCount { id, scope, .. } => self.split_unsent(id, scope),
         }
     }
 
@@ -5125,7 +5312,11 @@ impl Mail {
 
     /// The engine's notice that mail changed.
     pub fn changed(&mut self, c: Changed) {
+        self.splits_changed(&c);
         self.latest = self.latest.max(c.revision);
+        // Cleanup's groups and the screener's senders follow the list (clean.rs, screen.rs).
+        self.clean_changed(c.list || c.whole_account);
+        self.screen_changed(c.list || c.whole_account);
         // Search's results hold still while mail arrives or changes; Refresh catches up.
         if let Some(f) = &mut self.finder
             && !f.answered.is_empty()
@@ -5139,7 +5330,7 @@ impl Mail {
             // The person is still at the field (not working in the results): the results just
             // catch up, quietly. Only once they're in the results do they hold still and say
             // "Mail changed · Refresh" (3R4: the launch sync landing isn't news).
-            if f.in_field {
+            if f.in_field || f.split.is_some() {
                 f.stale = true;
                 self.ask_find(None);
                 if let Some(f) = &mut self.finder {
@@ -5614,6 +5805,8 @@ impl Mail {
             Req::Open { key, .. } => self.answer_reader(key, true, false, result, &mut fx),
             Req::Hydrate { key, message } => {
                 self.hydrating.retain(|(k, m)| !(*k == key && *m == message));
+                // The attachment browser lists the files that came with it (browse.rs).
+                self.browse_hydrated(&message);
                 // A download that failed says so where the text would be, until Try again: the
                 // start from the list alone would read as the whole message.
                 match result {
@@ -5698,6 +5891,11 @@ impl Mail {
                 // The change this undo brings reloads the list at once, not RELOAD_GAP later
                 // (the rows it brings back are wanted now).
                 self.reload_now();
+                // A list read asked for before the undo answered can land after it without
+                // the row it brought back: it's read again, not landed without it.
+                if let Some(load) = self.load {
+                    self.start_load(load.kind);
+                }
                 match result {
                     Err(f) => self.show_late_notice(NoticeKind::Failed, format!("Couldn't undo. {}", dir::sentence(f)), None, now, &mut fx),
                     // An account's undo is a change of its own, watched like the first (and,
@@ -5849,13 +6047,51 @@ impl Mail {
                         UnsubState::Mailing(o.id)
                     }
                     Ok(_) => UnsubState::Done,
-                    Err(f) => UnsubState::Failed(unsub_failure(&f, how)),
+                    Err(f) => {
+                        // The next press offers the ways below this one (the same list busy
+                        // elsewhere is no reason to).
+                        if f != Fault::Busy {
+                            let failed = match how {
+                                inbox_api::UnsubscribeHow::OneClick => 0,
+                                inbox_api::UnsubscribeHow::Mail => 1,
+                                inbox_api::UnsubscribeHow::Agent => 2,
+                            };
+                            self.ladder.stepped.insert(message.clone(), failed);
+                        }
+                        UnsubState::Failed(unsub_failure(&f, how))
+                    }
                 };
                 if let UnsubState::Failed(why) = &st {
                     self.show_notice(NoticeKind::Failed, why.clone(), None, UndoRef::None, now, &mut fx);
                 }
+                // OpenCode's agent takes a while: when it's done the person may be elsewhere.
+                if how == inbox_api::UnsubscribeHow::Agent && st == UnsubState::Done {
+                    let who = self.reader.page.as_ref().and_then(|p| p.messages.iter().find(|m| m.header.id == message)).map(|m| m.header.from.name.clone()).filter(|n| !n.trim().is_empty());
+                    let said = who.map_or_else(|| "Unsubscribed from the list.".to_owned(), |who| format!("Unsubscribed from {who}."));
+                    self.show_notice(NoticeKind::Info, said, None, UndoRef::None, now, &mut fx);
+                }
                 self.unsub.insert(message, st);
                 self.revs.reader += 1;
+            }
+            Req::SenderGroups => match result {
+                Ok(Answer::SenderGroups(groups)) => fx.extend(self.clean_answered(Some(groups), now)),
+                _ => fx.extend(self.clean_answered(None, now)),
+            },
+            Req::SenderChoice { choice, .. } => {
+                if let Err(f) = result {
+                    let what = if choice == Some(inbox_api::SenderChoiceKind::Keep) || choice.is_none() { "keep that sender" } else { "answer for that sender" };
+                    self.show_notice(NoticeKind::Failed, format!("Couldn't {what}. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
+                }
+            }
+            Req::ScreenedSenders => match result {
+                Ok(Answer::Screened { on, senders }) => self.screen_answered(Some((on, senders))),
+                _ => self.screen_answered(None),
+            },
+            Req::Screener { .. } => {
+                if let Err(f) = result {
+                    self.show_notice(NoticeKind::Failed, format!("Couldn't change the screener. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
+                }
+                self.screen_refresh();
             }
             // The engine's list changed: the reader's page says who's allowed when read again.
             Req::AllowImages { .. } | Req::ForbidImages { .. } => {
@@ -5994,6 +6230,8 @@ impl Mail {
                     // behind the person's back. The whole text of a message is no attachment.
                     let here = self.reader.page.as_ref().is_some_and(|p| p.messages.iter().any(|m| m.header.id == at.message));
                     if !here {
+                        // One the attachment browser asked for (browse.rs).
+                        fx.extend(self.browse_landed(&at, path, detected, look));
                     } else if cfg!(target_arch = "wasm32") {
                         fx.push(Effect::OpenFile { path, name, detected });
                     } else if look && (web || shortcut) {
@@ -6008,6 +6246,7 @@ impl Mail {
                 }
                 self.revs.reader += 1;
             }
+            Req::Files(a) => self.browse_answer(a, result),
             Req::DraftRows { .. } => {
                 self.draft_rows_busy = false;
                 if let Ok(Answer::DraftRows(mut rows)) = result {
@@ -6021,6 +6260,7 @@ impl Mail {
                     self.revs.list += 1;
                 }
             }
+            Req::Know(k) => self.know_answer(k, result),
             Req::Person { address, to } => {
                 let page = match result {
                     Ok(Answer::SearchPage(p)) => Some(p),
@@ -6042,6 +6282,7 @@ impl Mail {
                     self.bulk_when_held = None;
                 }
                 if current && let Ok(Answer::SearchPage(page)) = result {
+                    let page = self.split_page(page);
                     self.found_landed(text, after.is_some(), page, &mut fx);
                     // "Select all 617 results": each page's results join the picks, and the next
                     // is asked for until there are none (5R3); a waiting action then goes.
@@ -6066,6 +6307,7 @@ impl Mail {
                     }
                 }
             }
+            Req::SplitCount { id, scope, .. } => self.split_counted(id, scope, result),
         }
         fx
     }
@@ -7461,10 +7703,16 @@ impl Mail {
             self.revs.list += 1;
         }
         // A search result opened is read in the results too, in place (appearance 63).
+        let mut in_split = None;
         if mark && let Some(f) = &mut self.finder && let Some(h) = f.hits.iter_mut().find(|h| h.row.key == key) {
             h.row.facts.unread = false;
             h.row.facts.unread_count = 0;
+            in_split = f.split.clone();
             self.revs.list += 1;
+        }
+        // A split's tab counts the unread that match it: one read is one less in this frame.
+        if let Some(id) = in_split {
+            self.split_count_moved(&id, -1);
         }
         self.want_reader = Some((key, open, None));
         // Opened deliberately (Enter, a click) after the keys stepped onto it: read now.
@@ -7483,7 +7731,7 @@ impl Mail {
     pub fn step(&mut self, event: Event, now: f64) -> Effects {
         self.last_now = now;
         let previewed = self.reader.key.clone();
-        let sheet = |o: &Overlay| matches!(o, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. });
+        let sheet = |o: &Overlay| matches!(o, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts);
         let was_sheet = sheet(&self.overlay);
         let mut fx = self.step_inner(event, now);
         if let Some(page) = self.reader.from_ahead.take() {
@@ -7544,7 +7792,12 @@ impl Mail {
     }
 
     fn step_inner(&mut self, event: Event, now: f64) -> Effects {
+        let event = match event {
+            Event::Glance(act) => return self.glance_step(act, now),
+            e => e,
+        };
         let mut fx = Effects::new();
+        self.splits_before(&event, &mut fx);
         // The person placed the cursor (a sheet opening or closing doesn't count).
         if matches!(event, Event::Move(_) | Event::Activate(_) | Event::OpenCursor | Event::TogglePick) {
             self.touched = true;
@@ -7604,8 +7857,9 @@ impl Mail {
             }
             return self.step_inner(*inner, now);
         }
-        // With conversations picked, an action acts on all of them (pick.rs).
-        if self.picking() && self.overlay == Overlay::None {
+        // With conversations picked, an action acts on all of them (pick.rs). Not while the
+        // attachment browser covers the list: its Escape leaves it, it doesn't clear them.
+        if self.picking() && self.overlay == Overlay::None && !self.browsing() {
             let bulk = match &event {
                 Event::ToggleStar => Some(self.bulk_toggle(true)),
                 Event::ToggleRead => Some(self.bulk_toggle(false)),
@@ -7624,7 +7878,8 @@ impl Mail {
                 self.bulk(b, now, &mut fx);
                 return fx;
             }
-            if matches!(event, Event::Back) {
+            // In the list Back lets them go; reading a conversation, it goes to the list and keeps them.
+            if matches!(event, Event::Back) && !matches!(self.selection, Selection::Reading { .. }) {
                 self.clear_picks();
                 return fx;
             }
@@ -7954,6 +8209,7 @@ impl Mail {
                 if let Some(item) = self.tab_places.remove(&(self.scope_id(), tab)) {
                     self.landing = Some(Landing::On(item));
                 }
+                fx.push(Effect::RevealTab(format!("split-{tab}")));
             }
             Event::TogglePin(id) => self.toggle_pin(id, &mut fx),
             Event::StepTab(delta) => self.step_tab(delta, now, &mut fx),
@@ -8165,6 +8421,7 @@ impl Mail {
                 }
             }
             Event::FindOpen => {
+                self.browse_leave();
                 if self.finder.is_none() {
                     self.finder = Some(Finder::new(String::new(), self.selection.clone()));
                     self.keys_to_list();
@@ -8279,6 +8536,7 @@ impl Mail {
                 }
             }
             Event::FindWith(text) => {
+                self.browse_leave();
                 // One search: the command menu's words go to search's place, everywhere.
                 if self.finder.is_none() {
                     self.finder = Some(Finder::new(String::new(), self.selection.clone()));
@@ -8383,9 +8641,12 @@ impl Mail {
             Event::CloseOverlay => match self.overlay {
                 // The form returns to Settings when Settings opened it.
                 Overlay::AddAccount { from_settings: true } => self.set_overlay(Overlay::Settings),
+                Overlay::Rule { .. } => self.rule_sheet_closes(&mut fx),
                 _ => self.set_overlay(Overlay::None),
             },
             Event::CommandQuery(text) => {
+                // Words that find Cleanup fetch its groups now, so it opens with them (clean.rs).
+                self.clean_prefetch(&text);
                 let text = format!("{}{text}", self.command_verb);
                 if let Overlay::Commands { query, .. } = &self.overlay
                     && *query != text
@@ -8409,6 +8670,11 @@ impl Mail {
             }
             Event::CommandPick(index) => {
                 if let Some(command) = self.filtered_commands().into_iter().nth(index) {
+                    // Asking the mail keeps the menu open: the answer comes into it.
+                    if let Event::Know(e) = command.event {
+                        fx.extend(self.know_event(e, now));
+                        return fx;
+                    }
                     let alone = self.alone_target.take();
                     // For the conversation the menu was opened on: if another has the cursor now
                     // (that one left meanwhile), nothing.
@@ -8428,7 +8694,6 @@ impl Mail {
                 self.reply_to = self.cursor_parent();
                 self.compose(crate::compose::Mode::Reply, now, &mut fx);
             }
-            Event::SwitchOnSending { account, then, thread } => fx.push(Effect::SwitchOnSending { account, then, thread }),
             Event::Compose(mode) => {
                 self.reply_to = if mode == crate::compose::Mode::New { None } else { self.cursor_parent() };
                 self.compose(mode, now, &mut fx);
@@ -8692,6 +8957,11 @@ impl Mail {
                     fx.push(Effect::Copy(a));
                 }
             }
+            Event::Clean(act) => fx.extend(self.clean_step(act, now)),
+            Event::Screen(act) => fx.extend(self.screen_step(act, now)),
+            // A Cleanup row's question answered (clean.rs): unsubscribe, and mark theirs done.
+            Event::UnsubscribeNow(id) if self.clean_has(&id) => fx.extend(self.clean_unsubscribe_now(&id, false, now)),
+            Event::UnsubscribePage(id) if self.clean_has(&id) => fx.extend(self.clean_unsubscribe_now(&id, true, now)),
             // Every way in (the header's link, the message's More, the command menu, the menu
             // bar) asks the same question first.
             Event::Unsubscribe(id) => {
@@ -8718,6 +8988,16 @@ impl Mail {
                 if let (Some(key), Some(way)) = (self.reader.key.clone(), self.unsubscribe_of(&id)) {
                     match way {
                         UnsubWay::Page(url) => fx.push(Effect::OpenUrl(url)),
+                        UnsubWay::Agent(_) => {
+                            // Yes once is yes from then on: its first question isn't asked again.
+                            if !self.ladder.agent_ok {
+                                self.ladder.agent_ok = true;
+                                fx.push(Effect::SavePanes);
+                            }
+                            self.unsub.insert(id.clone(), UnsubState::Sending);
+                            self.unsub_asks.push(Req::Unsubscribe { key, message: id, how: inbox_api::UnsubscribeHow::Agent });
+                            self.revs.reader += 1;
+                        }
                         UnsubWay::OneClick | UnsubWay::Mail => {
                             let how = if way == UnsubWay::OneClick { inbox_api::UnsubscribeHow::OneClick } else { inbox_api::UnsubscribeHow::Mail };
                             self.unsub.insert(id.clone(), UnsubState::Sending);
@@ -8725,6 +9005,11 @@ impl Mail {
                             self.revs.reader += 1;
                         }
                     }
+                }
+            }
+            Event::UnsubscribePage(id) => {
+                if let Some(UnsubWay::Agent(url) | UnsubWay::Page(url)) = self.unsubscribe_of(&id) {
+                    fx.push(Effect::OpenUrl(url));
                 }
             }
             Event::AllowImages(id, on) => {
@@ -8829,6 +9114,9 @@ impl Mail {
                     fx.push(Effect::SaveDialog { message, part, name: files::safe_file_name(&f.name) });
                 }
             }
+            Event::SaveFileTo(message, part, to) if self.browse.saving.as_ref().is_some_and(|(m, p)| *m == message && *p == part) => {
+                self.browse_save_to(&message, &part, to);
+            }
             Event::SaveFileTo(message, part, to) => {
                 if let Some((key, _)) = self.file_info(&message, &part) {
                     self.files.want(&key, files::Part { message, part }, files::Want::Save(to));
@@ -8878,6 +9166,9 @@ impl Mail {
                     fx.push(Effect::OpenHtml(id));
                 }
             }
+            Event::Know(e) => fx.extend(self.know_event(e, now)),
+            // Answered first thing in step_inner (mail/smart.rs).
+            Event::Glance(_) => {}
             Event::TogglePlain => {
                 if let Some(id) = self.html_target() {
                     toggle(&mut self.plain, id);
@@ -8933,6 +9224,8 @@ impl Mail {
                 self.going_at = self.key_at;
             }
             Event::Go(c) => {
+                // G A as in Gmail: All mail, as G E does.
+                let c = if c == 'a' { 'e' } else { c };
                 self.going_at = f64::NEG_INFINITY;
                 if c == 'l' {
                     // Labels have no one place: the drawer, at the first of them.
@@ -9047,6 +9340,24 @@ impl Mail {
             // Settings › OpenCode: the app asks the engine for these (App::send); the mail model
             // has nothing of its own to do.
             Event::OpenCodeRemote | Event::OpenCodeConnect | Event::OpenCodeDisconnect | Event::OpenCodeModel { .. } => {}
+            // Remind me if no reply: the app asks the engine (or keeps it with the message).
+            Event::FollowUp(at) => {
+                self.set_overlay(Overlay::None);
+                fx.push(Effect::Compose(ComposeAct::FollowUp(Some(at))));
+            }
+            Event::Unfollow => {
+                self.set_overlay(Overlay::None);
+                fx.push(Effect::Compose(ComposeAct::FollowUp(None)));
+            }
+            Event::Mute(on) => {
+                self.set_overlay(Overlay::None);
+                self.mute_step(on, now, &mut fx);
+            }
+            Event::Block(on) => {
+                self.set_overlay(Overlay::None);
+                self.block_step(on, now, &mut fx);
+            }
+            Event::Unblock(address) => self.unblock_step(address, &mut fx),
             Event::Retry(key, message) => {
                 self.hydrate_failed.remove(&message);
                 self.revs.reader += 1;
@@ -9055,6 +9366,39 @@ impl Mail {
                     self.hydrate.push(want);
                 }
             }
+            // Draft with OpenCode: with no reply open, ⌘J opens one first, as R does, and writes
+            // it once it's there.
+            Event::Write(act) => {
+                if act == crate::write::Act::Start && self.reply == Reply::Closed {
+                    self.reply_to = self.cursor_parent();
+                    self.compose(crate::compose::Mode::Reply, now, &mut fx);
+                }
+                // Refused (an account that can't send says why), or nothing being written.
+                if self.reply != Reply::Closed {
+                    fx.push(Effect::Compose(ComposeAct::Write(act)));
+                }
+            }
+            // A reply chip: the reply opens, as R opens it, with its words written.
+            Event::Chip(n) => {
+                if let Some(words) = self.chips().get(n).cloned() {
+                    self.reply_to = self.cursor_parent();
+                    self.compose(crate::compose::Mode::Reply, now, &mut fx);
+                    if self.reply != Reply::Closed {
+                        fx.push(Effect::Compose(ComposeAct::Chip(words)));
+                    }
+                }
+            }
+            // Snippets: the app has the message and the sheet's fields (app/snippets.rs).
+            Event::Snippet(act) => fx.push(Effect::Compose(ComposeAct::Snippet(act))),
+            Event::Rule(act) => self.rule_act(act, &mut fx),
+            Event::Split(act) => self.split_act(act, now, &mut fx),
+            Event::Contributed(id) => {
+                let keys = if self.picking() { self.picked.clone() } else { self.cursor().and_then(|i| if let Item::Thread(k) = i { Some(k) } else { None }).into_iter().collect() };
+                fx.push(Effect::Contributed(id, keys));
+            }
+            Event::Files(act) => fx = self.browse_step(act, now),
+            Event::ToggleShortcuts => self.set_overlay(if self.overlay == Overlay::Shortcuts { Overlay::None } else { Overlay::Shortcuts }),
+            Event::ForwardAttachment => fx.extend(crate::native::forward_attachment::step(self, now)),
         }
         fx
     }
@@ -9100,6 +9444,8 @@ impl Mail {
     /// conversation if it's still there, else taking the first); a further page adds to it.
     fn found_landed(&mut self, q: String, further: bool, page: inbox_api::SearchPage, fx: &mut Effects) {
         let Some(f) = &mut self.finder else { return };
+        // A split's results again after a change: they stay where the person is in them.
+        let again = f.split.is_some() && f.answered == q;
         let mut dry = false;
         if further {
             // Pages can overlap (the engine's ranking moves with the clock between pages): keep
@@ -9120,7 +9466,9 @@ impl Mail {
             f.hits[top..].sort_by_key(|h| std::cmp::Reverse(h.row.facts.date));
             f.gone.clear();
             f.stale = false;
-            f.generation += 1;
+            if !again {
+                f.generation += 1;
+            }
         }
         f.answered = q;
         f.everywhere_answered = f.everywhere;
@@ -9128,7 +9476,7 @@ impl Mail {
         f.more = page.more;
         f.next = page.next;
         f.indexing = page.indexing;
-        if !further {
+        if !further && !again {
             fx.push(Effect::FindTop);
         }
         if dry && let Some(next) = f.next.clone() {
@@ -9136,9 +9484,10 @@ impl Mail {
             self.ask_find(Some(next));
         }
         self.revs.list += 1;
-        self.cursor_on_found_from(!further, fx);
+        self.cursor_on_found_from(!further && !again, fx);
         // The conversation the results show opens on the message that matches what's typed now.
         if !further
+            && !again
             && let Some(q) = self.finder.as_ref().map(|f| f.query.trim().to_owned()).filter(|q| !q.is_empty())
         {
             match self.reader.page.as_ref().map(|p| self.arrival_target(p, &Arrive::Matching(q.clone()))) {
@@ -9163,6 +9512,18 @@ impl Mail {
     /// conversation keeps it.
     fn cursor_on_found_from(&mut self, fresh: bool, fx: &mut Effects) {
         let found: Vec<Item> = self.cursor_items();
+        // A split's results come back to the row its cursor was on when the person left it, if
+        // that's still one of its matches (the engine's tabs keep theirs the same way).
+        if fresh
+            && !matches!(self.selection, Selection::Reading { .. })
+            && let Some(id) = self.finder.as_ref().and_then(|f| f.split.clone())
+            && let Some(item) = self.split_place(&id)
+            && found.contains(&item)
+        {
+            self.set_selection(Selection::Cursor(item.clone()));
+            fx.push(Effect::Reveal(item_key(&item)));
+            return;
+        }
         // Someone reading one of the results keeps it. One reading a conversation that isn't
         // among them (the reply just sent, then "/": 6W1) doesn't: the cursor goes to the
         // results, so what's drawn as current and what Enter opens are the same row.
@@ -9211,6 +9572,9 @@ impl Mail {
     /// Back to where the person was: the same mailbox (it never left), the same cursor row; the
     /// list kept its scroll underneath.
     fn close_finder(&mut self, fx: &mut Effects) {
+        if self.split_home(fx) {
+            return;
+        }
         let Some(f) = self.finder.take() else { return };
         self.clear_picks();
         // The conversation it was opened from shows again, if results previewed another.
@@ -9282,6 +9646,8 @@ impl Mail {
     }
 
     fn set_route(&mut self, route: Route, fx: &mut Effects) {
+        // Going to a place leaves the attachment browser (browse.rs).
+        self.browse_leave();
         if route == self.route {
             return;
         }
@@ -9705,6 +10071,11 @@ impl Mail {
             fx.push(Effect::Focus(FocusTarget::List));
             return;
         }
+        // The attachment browser goes back to where it was opened (browse.rs).
+        if self.browse.place.is_some() {
+            fx.extend(self.browse_step(browse::Act::Back, 0.0));
+            return;
+        }
         if self.finder.is_some() {
             self.close_finder(fx);
             return;
@@ -9768,8 +10139,33 @@ impl Mail {
             Edit::Archive => self.finder.as_ref().is_some_and(|f| !f.everywhere) && !self.archive_keeps_row(key),
             _ => false,
         };
+        let Some((at, unread, split)) = self.finder.as_ref().and_then(|f| {
+            let at = f.hits.iter().position(|h| h.row.key == *key)?;
+            Some((at, f.hits[at].row.facts.unread, f.split.clone()))
+        }) else {
+            return;
+        };
+        // A split's tab counts the unread that match it: the one read or out of its place is
+        // one less in this frame, as the engine's tabs' counts move, before the count asked
+        // again confirms it.
+        if let Some(id) = split {
+            let delta = match edit {
+                // Marked read when it was unread, or unread when it was read.
+                Edit::Read(v) if v == unread => {
+                    if v {
+                        -1
+                    } else {
+                        1
+                    }
+                }
+                _ if leaves && unread => -1,
+                _ => 0,
+            };
+            if delta != 0 {
+                self.split_count_moved(&id, delta);
+            }
+        }
         let Some(f) = &mut self.finder else { return };
-        let Some(at) = f.hits.iter().position(|h| h.row.key == *key) else { return };
         match edit {
             Edit::Star(v) => f.hits[at].row.facts.starred = v,
             Edit::Read(v) => f.hits[at].row.facts.unread = !v,
@@ -10309,7 +10705,7 @@ impl Mail {
         // An action already in the history (a late notice about it, offering its Undo again) isn't
         // put there a second time.
         let known = matches!(undo, UndoRef::Ready(_)) && self.history.iter().any(|u| u.undo == undo || u.group.contains(&undo));
-        if matches!(undo, UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Label(_)) && !known {
+        if matches!(undo, UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Label(_) | UndoRef::Split(_)) && !known {
             let (again, local) = match undo {
                 UndoRef::Pending(id) => (self.acts.iter().find(|a| a.id == id).cloned(), self.local.iter().any(|e| e.act == id)),
                 _ => (None, false),
@@ -10321,7 +10717,7 @@ impl Mail {
                 UndoRef::Pending(id) => Some(id),
                 _ => None,
             };
-            self.history.push(Undoable { undo: undo.clone(), again, local, text: text.clone(), subject: subject.clone(), selection: self.selection.clone(), scope: self.route.scope.clone(), group: Vec::new(), bulk: None, act, until: None });
+            self.history.push(Undoable { undo: undo.clone(), again, quiet: None, local, text: text.clone(), subject: subject.clone(), selection: self.selection.clone(), scope: self.route.scope.clone(), group: Vec::new(), bulk: None, act, until: None });
             if self.history.len() > UNDO_DEPTH {
                 self.history.remove(0);
             }
@@ -10369,7 +10765,7 @@ impl Mail {
     /// Whether a notice raised now waits: under a sheet, or (`late`) behind a notice whose
     /// Undo is still up (unless it's that same undo's own news, a send's progress).
     fn holds_back(&self, late: bool, next: &UndoRef, now: f64) -> bool {
-        let sheet = matches!(self.overlay, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. });
+        let sheet = matches!(self.overlay, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts);
         let live_undo = matches!(&self.notice, Notice::Shown { undo, due, .. } if now < *due && !matches!(undo, UndoRef::None | UndoRef::GoOn(_)) && undo != next);
         sheet || (late && live_undo)
     }
@@ -10381,7 +10777,7 @@ impl Mail {
             && now < until
             && !self.history.iter().any(|u| u.undo == w.undo)
         {
-            self.history.push(Undoable { undo: w.undo, again: None, local: false, text: w.text, subject: w.subject, selection: self.selection.clone(), scope: self.route.scope.clone(), group: Vec::new(), bulk: None, act: None, until: Some(until) });
+            self.history.push(Undoable { undo: w.undo, again: None, quiet: None, local: false, text: w.text, subject: w.subject, selection: self.selection.clone(), scope: self.route.scope.clone(), group: Vec::new(), bulk: None, act: None, until: Some(until) });
             if self.history.len() > UNDO_DEPTH {
                 self.history.remove(0);
             }
@@ -10400,7 +10796,7 @@ impl Mail {
             && !self.history.iter().any(|u| u.undo == *held)
         {
             self.retired = Some(*id);
-            let entry = Undoable { undo: held.clone(), again: None, local: false, text: text.clone(), subject: subject.clone(), selection: selection.clone(), scope: self.route.scope.clone(), group: Vec::new(), bulk: None, act: None, until: Some(*due) };
+            let entry = Undoable { undo: held.clone(), again: None, quiet: None, local: false, text: text.clone(), subject: subject.clone(), selection: selection.clone(), scope: self.route.scope.clone(), group: Vec::new(), bulk: None, act: None, until: Some(*due) };
             // Below the newer action's own entry when it's already on top (it waited under a
             // sheet, or was recorded just before): Z reaches the newer one first.
             let top_is_next = self.history.last().is_some_and(|u| u.undo == *next && !matches!(next, UndoRef::None));
@@ -10421,7 +10817,7 @@ impl Mail {
     /// Undo) gives way; otherwise only an empty place takes it (the person's newest stays its
     /// time).
     fn flush_waiting(&mut self, sheet_closed: bool, now: f64, fx: &mut Effects) {
-        if self.waiting.is_none() || matches!(self.overlay, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. }) {
+        if self.waiting.is_none() || matches!(self.overlay, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts) {
             return;
         }
         let up = match &self.notice {
@@ -10455,7 +10851,7 @@ impl Mail {
             "elsewhere" => self.show_notice_for(NoticeKind::Elsewhere, "“Receipts” was deleted elsewhere".to_owned(), None, UndoRef::None, NOTICE_SECS * 2.0, now, &mut fx),
             "late-refusal" => self.show_late_notice(NoticeKind::Failed, "Couldn't mark it done. The server didn't accept it.".to_owned(), None, now, &mut fx),
             "download" => self.show_notice_for(NoticeKind::Info, "Downloading older mail: about 2 hours left. Everything new arrives as usual.".to_owned(), None, UndoRef::None, 8.0, now, &mut fx),
-            "already" => fx.extend(self.compose_own_notice(NoticeKind::Info, "debug@example.com is already in Inbox.".to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
+            "already" => fx.extend(self.compose_own_notice(NoticeKind::Info, "debug@example.com is already in Crypt.".to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
             "send-failed" => fx.extend(self.compose_late_notice(NoticeKind::Failed, "Couldn't send".to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
             "hold" => fx.extend(self.compose_notice(NoticeKind::Sent, "Sending".to_owned(), Some("Debug hold".to_owned()), UndoRef::Send(900_001), crate::compose::HOLD_SECS, now)),
             "saved" => fx.extend(self.compose_notice(NoticeKind::Sent, "Draft saved".to_owned(), None, UndoRef::None, 3.0, now)),
@@ -10671,16 +11067,11 @@ impl Mail {
             }
         };
         match crate::compose::can_compose(&self.dir, &key.account) {
-            // Not switched on: the notice offers to switch it on here, and then opens this.
+            // It can't send yet (sending switches on by itself once it can): what it lacks, or
+            // why its send check didn't pass.
             crate::compose::Can::No => {
-                // Only a Google account's sending is switched on by a check here; another says
-                // what it needs (as Settings does).
-                if self.dir.account(&key.account).is_some_and(|a| self.checks_sending(a)) {
-                    self.show_notice_for(NoticeKind::Failed, crate::compose::CANT_SEND.to_owned(), None, UndoRef::SwitchOn { account: key.account.clone(), then: mode, thread: Some(key.clone()) }, NOTICE_SECS * 3.0, now, fx);
-                    fx.push(Effect::FocusKey("switch-on-sending".to_owned()));
-                } else {
-                    self.show_notice(NoticeKind::Failed, crate::words::NO_SMTP.to_owned(), None, UndoRef::None, now, fx);
-                }
+                let words = self.dir.account(&key.account).map_or_else(|| crate::compose::CANT_SEND.to_owned(), |a| self.cant_send(a));
+                self.show_notice(NoticeKind::Failed, words, None, UndoRef::None, now, fx);
                 return;
             }
             crate::compose::Can::Allow => {
@@ -10813,8 +11204,28 @@ impl Mail {
                 self.show_notice(NoticeKind::Archived, u.text.clone(), u.subject.clone(), UndoRef::Pending(id), now, fx);
                 if let Some(h) = self.history.last_mut() {
                     h.selection = before;
+                    // A Mute or a Block again, for the Z and the Shift-Z after this one.
+                    h.quiet = u.quiet.clone();
                 }
             }
+        }
+        // A mute or a block is its move and a rule: the move was done again above, the rule here,
+        // as the action asked the engine for it.
+        if let Some(q) = &u.quiet {
+            fx.push(Effect::Quiet(q.clone()));
+        }
+        // A redo that takes its row out of the list drops it from the picks, as Done and Delete
+        // do: a picked row that isn't there still counts, and takes the next key's action.
+        if let Target::Thread(key) = &a.target
+            && matches!(a.edit, Edit::Archive | Edit::Trash)
+            && !(matches!(a.edit, Edit::Archive) && self.archive_keeps_row(key))
+        {
+            self.picked.retain(|k| k != key);
+            self.pick_except.retain(|k| k != key);
+            if self.pick_anchor.as_ref() == Some(key) {
+                self.pick_anchor = None;
+            }
+            self.picks_changed();
         }
         self.redoing = false;
         if let Notice::Shown { text, .. } = &mut self.notice {
@@ -10903,14 +11314,14 @@ impl Mail {
                 let undo = u.undo.clone();
                 // A label change isn't redone (Shift-Z): its undo is the engine's, made once; nor
                 // a held send or discard.
-                if !matches!(undo, UndoRef::Label(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal) && !u.group.iter().any(|g| matches!(g, UndoRef::Send(_))) {
+                if !matches!(undo, UndoRef::Label(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Split(_)) && !u.group.iter().any(|g| matches!(g, UndoRef::Send(_))) {
                     self.redone.push(u);
                 }
                 (undo, selection, said)
             }
         };
         match undo {
-            UndoRef::None | UndoRef::Allow(_) | UndoRef::GoOn(_) | UndoRef::SwitchOn { .. } | UndoRef::Elsewhere { .. } => return,
+            UndoRef::None | UndoRef::Allow(_) | UndoRef::GoOn(_) | UndoRef::Elsewhere { .. } => return,
             // The engine takes the label change back (a deleted label is made again and put back
             // on its messages); the sidebar follows.
             // The engine takes the label change back (a deleted label is made again and put back
@@ -10952,6 +11363,11 @@ impl Mail {
             UndoRef::Removal => {
                 self.set_notice(Notice::None);
                 fx.push(Effect::KeepAccount);
+                return;
+            }
+            UndoRef::Split(undo) => {
+                self.set_notice(Notice::None);
+                self.split_back(undo, fx);
                 return;
             }
             UndoRef::Pending(act) => {
@@ -11008,6 +11424,9 @@ fn on_cursor(e: &Event) -> bool {
         Event::Archive | Event::Delete | Event::Unarchive | Event::Spam(_) | Event::ToggleStar | Event::ToggleRead | Event::Label { .. } | Event::MoveTo(_) | Event::Remind(_) | Event::OpenCursor | Event::OpenReply | Event::TogglePick | Event::ExtendPick(_) | Event::HeldHere => true,
         Event::Compose(mode) => !matches!(mode, Mode::New),
         Event::CommandsWith(v) => v == commands::REMIND_VERB || v == "Label as " || v == "Move to ",
+        Event::Mute(_) | Event::Block(_) => true,
+        Event::Contributed(id) => crate::contributed::on_conversations(id),
+        Event::ForwardAttachment => true,
         _ => false,
     }
 }

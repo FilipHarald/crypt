@@ -62,6 +62,17 @@ impl Worker {
         if revision < 1 || !inbox_mail::fields_fit(&fields) || quote.len() > 2 * 1024 * 1024 {
             return Err(Fault::Invalid);
         }
+        // Gone out already: the answer is where it is, never the draft brought back as unsent
+        // (made anew here, it would be sent a second time). The draft channel says so too, so
+        // words written only here are kept as a new draft.
+        if self.store.draft_gone_out(id)? {
+            self.draft_notify(id, account, DraftServer::SentElsewhere);
+            let mut d = self.carried_origin(account, mode, parent, from, id)?;
+            d.set_parts(fields, quote);
+            d.revision = revision;
+            d.server = DraftServer::SentElsewhere;
+            return Ok(d);
+        }
         let mut d = match self.store.carried_draft(id)? {
             Some(d) if d.account != account || d.mode != mode => return Err(Fault::Stale),
             Some(d) if d.revision > revision => return Ok(d),
@@ -91,7 +102,12 @@ impl Worker {
         from: Option<&str>,
     ) -> Result<()> {
         uuid::Uuid::parse_str(id).map_err(|_| Fault::Invalid)?;
-        let draft = if let Some(d) = self.store.carried_draft(id)? {
+        let draft = if self.store.draft_gone_out(id)? {
+            // Gone out already: nothing made here; the answer is where it is.
+            let mut d = self.carried_origin(account, mode, parent, from, id)?;
+            d.server = DraftServer::SentElsewhere;
+            d
+        } else if let Some(d) = self.store.carried_draft(id)? {
             if d.account != account || d.mode != mode {
                 return Err(Fault::Stale);
             }

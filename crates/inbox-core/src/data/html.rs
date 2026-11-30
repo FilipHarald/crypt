@@ -165,6 +165,8 @@ pub(crate) fn delivery(d: &Delivery<'_>) -> String {
             format!(r#"<td style="padding:0 4px;width:25%"><div style="height:6px;border-radius:3px;background:{bar}"></div><div style="font-size:12px;padding-top:8px;font-weight:{weight}">{label}</div></td>"#)
         })
         .collect();
+    // The courier's own site, as its address is ("Swift Courier", tracking@swiftcourier.example).
+    let site = format!("{}.example", d.courier.to_ascii_lowercase().replace(' ', ""));
     format!(
         r#"<div style="background:#ffffff;padding:32px 20px;font-family:{FONT}">
 <table role="presentation" width="100%" style="max-width:520px;margin:0 auto">
@@ -173,7 +175,7 @@ pub(crate) fn delivery(d: &Delivery<'_>) -> String {
 <tr><td style="font-size:15px;color:#444444;padding:8px 0 24px">{detail}</td></tr>
 <tr><td><table role="presentation" width="100%"><tr>{cells}</tr></table></td></tr>
 <tr><td style="padding-top:28px;font-size:14px">Tracking number <b>{tracking}</b></td></tr>
-<tr><td style="padding-top:20px"><a href="https://track.example/{tracking}" style="background:{color};color:#ffffff;padding:11px 20px">Track parcel</a></td></tr>
+<tr><td style="padding-top:20px"><a href="https://{site}/track/{tracking}" style="background:{color};color:#ffffff;padding:11px 20px">Track parcel</a></td></tr>
 <tr><td style="padding-top:24px;font-size:12px;color:#8a8a8a">{courier}</td></tr>
 </table></div>"#,
         color = d.color,

@@ -53,8 +53,8 @@ pub fn shortened(t: &str) -> String {
 
 /// A forward's block over the original starts with this line.
 pub const FORWARD_MARK: &str = "---------- Forwarded message ----------";
-/// Sending is off for the account (no send check passed yet): said the same everywhere it shows;
-/// where a person asked to write, the notice carries "Switch on sending" itself.
+/// Sending is off for the account: it can't send at all yet (the engine switches sending on by
+/// itself once it can, with its send check). Said the same everywhere it shows.
 pub const CANT_SEND: &str = "Sending isn't switched on yet.";
 /// A refusal the server gave no reason for (7R6: a 404 was worded as the addresses' fault).
 const REJECTED: &str = "The server didn't accept it and didn't say why, so nothing was sent. Try sending it again.";
@@ -407,6 +407,16 @@ fn begin_id(local: &str) -> Option<String> {
     use std::hash::BuildHasher as _;
     static SEED: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
     let seed = SEED.get_or_init(std::collections::hash_map::RandomState::new);
+    // A browser's hash keys are the same on every page: this run's own random, drawn once here,
+    // tells its ids from another run's.
+    #[cfg(target_arch = "wasm32")]
+    let page = {
+        static PAGE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+        *PAGE.get_or_init(|| (crate::web::random(), crate::web::random()))
+    };
+    #[cfg(target_arch = "wasm32")]
+    let half = |n: u8| seed.hash_one((n, local, page));
+    #[cfg(not(target_arch = "wasm32"))]
     let half = |n: u8| seed.hash_one((n, local));
     let (a, b) = (half(0), half(1));
     // Version 4, variant 1, as a UUID is.
@@ -1228,7 +1238,7 @@ fn failure_words(f: Option<&inbox_api::SendFailure>) -> String {
         Some(F::SignInNeeded) => "Sign in to this account again in Settings › Accounts, then send it again.".to_owned(),
         Some(F::SenderNotAllowed) => crate::words::SENDER_REFUSED.to_owned(),
         Some(F::SubmissionDisabled) => crate::words::MS_SMTP_OFF.to_owned(),
-        Some(F::RateLimited { retry_after }) => crate::words::plural(retry_after.map_or(1, |s| s.div_ceil(60).max(1) as usize), "The server asked Inbox to wait before sending more. Try again in a minute.", "The server asked Inbox to wait before sending more. Try again in {n} minutes."),
+        Some(F::RateLimited { retry_after }) => crate::words::plural(retry_after.map_or(1, |s| s.div_ceil(60).max(1) as usize), "The server asked Crypt to wait before sending more. Try again in a minute.", "The server asked Crypt to wait before sending more. Try again in {n} minutes."),
         Some(F::ServerSaidNo { text, .. }) if !text.trim().is_empty() => {
             // Its words, without the reply code ahead of them ("550 5.7.1").
             let words: Vec<&str> = text.split_whitespace().skip_while(|w| w.trim_end_matches('-').chars().all(|c| c.is_ascii_digit() || c == '.')).collect();
@@ -3191,6 +3201,14 @@ pub struct Composer {
     pub outbox: Outbox,
     /// Bumped whenever what the composer or the outbox shows changes.
     pub revision: u64,
+    /// "Remind me if no reply" chosen while writing: the draft it's for, and when it comes back
+    /// if it went now (a Send later moves it on by as much).
+    pub followup: Option<(String, i64)>,
+    /// Draft with OpenCode's change line and its request (write.rs).
+    pub writer: crate::write::Writer,
+    /// Settings › Snippets' open one, and the message's snippet offer (snippets.rs).
+    pub snippets: crate::parts::snippets::Editor,
+    pub snippet_pick: crate::snippets::Pick,
 }
 
 impl Composer {
@@ -3272,6 +3290,10 @@ impl Composer {
             told_large: HashSet::new(),
             outbox: Outbox::open(profile),
             revision: 0,
+            followup: None,
+            writer: crate::write::Writer::default(),
+            snippets: crate::parts::snippets::Editor::default(),
+            snippet_pick: crate::snippets::Pick::default(),
         }
     }
 

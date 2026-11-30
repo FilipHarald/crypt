@@ -1,6 +1,6 @@
-# Inbox's service API
+# Crypt's service API
 
-Inbox runs one background service per profile. The desktop app, the web UI and any other client talk to the same engine over loopback HTTP and WebSocket. This is the reference for building another client, such as a phone app. It describes protocol 1; a client that sees another number must refuse the connection.
+Crypt runs one background service per profile. The desktop app, the web UI and any other client talk to the same engine over loopback HTTP and WebSocket. This is the reference for building another client, such as a phone app. It describes protocol 1; a client that sees another number must refuse the connection.
 
 The service speaks JSON. Requests and answers use the engine's own types (`inbox-api`), serialised as Rust's serde writes them: an enum is an object with one key, and a variant with no fields is just its name. Bytes travel as standard padded base64. Times ending `_ms` are Unix milliseconds; `expires` and `expires_s` are Unix seconds.
 
@@ -103,7 +103,7 @@ Lifetimes are fixed; using a session updates `seen_ms` but never extends `expire
 - `POST /api/password` (local only; body empty or `{}`) makes a new password, answers `{"password":"…"}` once, and ends every device and every pairing code; the keys of the devices this Mac connected go from every Mac.
 - Signing a device out signs out every device it paired, and those they paired: `by` in the list says which that is.
 - A revoked device's token stops working at once, and so does what it had begun: the rest of a body is refused with `401`, and a command still waiting for its turn never begins. An open WebSocket is dropped within a second, with no close frame, whatever it was waiting for; an open event stream just ends. Reconnecting is then `401`. The same goes for a host taken off the list, and for the tunnel's when remote access is turned off.
-- When the profile can't be written (a full disk), a sign-out, a new password, remote access turned off or a host taken away is in force all the same, and answered `500` with `{"error":"Done, but not saved: Inbox's folder can't be written to."}` (`"Not saved: …"` for hosts, where one added is not there). The service writes it as soon as it can; until then a restart would undo it.
+- When the profile can't be written (a full disk), a sign-out, a new password, remote access turned off or a host taken away is in force all the same, and answered `500` with `{"error":"Done, but not saved: Crypt's folder can't be written to."}` (`"Not saved: …"` for hosts, where one added is not there). The service writes it as soon as it can; until then a restart would undo it.
 
 ### Who a request is from
 
@@ -215,7 +215,7 @@ A malformed body is `400` with an empty body; a declared body over 32 MiB is `41
 | POST | `/api/command` | any | `{command}` | `{answer}` or `{fault}` | 200, 400, 401, 403, 408, 413, 421, 503 |
 | GET | `/api/image?url=` | any | – | image bytes | 200, 401, 404, 421 |
 | POST | `/api/files?name=&mime=` | any | bytes | `{id}` | 200, 400, 401, 403, 408, 413, 503 |
-| GET | `/api/files/{id}` | any | – | bytes | 200, 401, 404, 421 |
+| GET | `/api/files/{id}` | any | – | bytes | 200, 401, 404, 405, 421 |
 | GET | `/login`, `/auth/login` | open | – | the page, or `303` to `/` | 200, 303, 421 |
 | POST | `/login`, `/auth/login` | open | form or JSON | a token, or the page | 200, 303, 400, 401, 403, 408, 413 |
 | POST | `/auth/logout` | any | – | – | 204, 303, 401, 403 |
@@ -256,7 +256,7 @@ When remote access is on, `state` is `on` and `url` is `https://<route>.<tunnel-
 
 ### Files and pictures
 
-`POST /api/files?name=<name>&mime=<type>` stores bytes for one download. Both query parameters are required. The body may be 64 MiB; the answer is `{"id":"<32 hex>"}`, and the offer lasts five minutes. `GET /api/files/{id}` returns the bytes once, with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and a sandbox CSP. Only a short list of types is sent as itself (PNG, JPEG, GIF, WebP, AVIF, PDF, plain text); everything else is `application/octet-stream`. A second GET, an expired id or an unknown one is `404`. At most 256 MiB is held in all.
+`POST /api/files?name=<name>&mime=<type>` stores bytes for one download. Both query parameters are required. The body may be 64 MiB; the answer is `{"id":"<32 hex>"}`, and the offer lasts five minutes. `GET /api/files/{id}` returns the bytes once, with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and a sandbox CSP. Only a short list of types is sent as itself (PNG, JPEG, GIF, WebP, AVIF, PDF, plain text); everything else is `application/octet-stream`. A second GET, an expired id or an unknown one is `404`; a `HEAD` is `405` and spends nothing. At most 256 MiB is held in all.
 
 For a client that is not local, an answer that would carry a path of this computer instead carries a one-time `/api/files/<id>`:
 
@@ -624,3 +624,84 @@ These are limits and rough edges in the service as it stands, not instructions t
 - **A fault is HTTP 200.** `POST /api/command` answers `200` with `{"fault":…}`; sign-in and pairing use real status codes. A client must inspect the body, not only the status.
 - **SSE has no resume.** `GET /api/events` sends no event ids, `retry:` or `Last-Event-ID`; `refresh_required` carries only a count. Any reconnect means reading `Directory`, the `View` and the `Reader` again. The bundled client turns a reconnection's second `ready` into a signal for its app; a custom client must re-read itself.
 - **Only a password session signs out another device.** A phone paired by a link can sign out itself alone; a lost one is signed out from the Mac, or after signing in with the password. Signed out anywhere, a device is out on every Mac and for good: it has to pair again. There is no per-device permission or "this device only" rule.
+
+## Agents (MCP)
+
+The person's own agents (OpenCode, Claude Code, any MCP client) reach the mail on this Mac through an MCP server in the service. It speaks the 2026-07-28 revision (stateless, every request carrying its `_meta`) and the earlier ones that begin with `initialize` (2025-11-25, 2025-06-18, 2025-03-26, with an `Mcp-Session-Id`).
+
+Set it up once, with the paths this Mac has (Settings › Agents copies the line with them filled in):
+
+    opencode mcp add inbox --global -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp
+    claude mcp add --scope user inbox -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp
+
+`inboxctl mcp` carries MCP over stdio to the running service: one JSON-RPC message a line, each posted to `POST /mcp` with the registration's secret (read again for every message, so a restarted service is found). When the service isn't running a request is answered `-31000` ("Crypt isn't running on this Mac."). `POST /mcp` itself is this computer's programs' alone (the `Local` principal); a request with an `Origin` is `403`, so no page reaches it. `GET /mcp` is `405`; `DELETE /mcp` ends an earlier revision's session.
+
+### What each agent may do
+
+A client is known by the name it gives (`clientInfo.name`): "opencode", "claude-code". Reading and organizing are open to every client; sending, and changing the setup, are off for each until the person allows them:
+
+| Tier | What | Who allows it |
+| --- | --- | --- |
+| read | lists, search, reading, status, the hooks | always |
+| organize | what undo takes back, drafts, labels, reminders, the default From | always |
+| send | sending, test sends, unsubscribing, answering invitations | Settings › Agents, or `inboxctl agents allow CLIENT send` typed at a terminal |
+| manage | accounts, other Macs, remote access, devices, hooks, files on this Mac, anything new | the same, with `manage` |
+
+No tool changes a tier, reads the service's password, or confirms another Mac's pairing code (the person compares it on both Macs). No answer carries a secret: keys named like a password, secret or token are hidden. A send goes through the hold, the send check and the engine's never-twice rule, as the app's does. The tiers shape what an agent's tools will do; a program that already runs as the person can read the registration secret itself.
+
+`GET /api/agents` (local) lists the clients that have connected, `{"clients":[{"id","name","send","manage","first_ms","seen_ms"}],"hooks":{…}}` (the hooks as `list_hooks` answers them); `PUT /api/agents/clients/{id}` with `{"send":bool}` or `{"manage":bool}` changes one; `DELETE` forgets it. These routes are never tools.
+
+### Tools
+
+| Tool | Tier | What |
+| --- | --- | --- |
+| `list_mailboxes` | read | accounts and every mailbox, unified scopes first |
+| `list_conversations` | read | a mailbox's conversations (default `@inboxes`), with a cursor |
+| `search_mail` | read | the app's search words (`from:`, `subject:`, `newer_than:`…) |
+| `read_conversation` | read | the newest messages of a conversation as text; fetches text not here yet, marks nothing read |
+| `new_mail` | read | arrivals since a seq (`last` back as `after`) |
+| `update_conversations` | organize | done, inbox, read, unread, star, unstar, trash, spam, not_spam, add_label, remove_label, move; each answer has the operation for `undo` |
+| `undo` | organize | takes a change back |
+| `write_draft` | organize | a new message, reply, reply all or forward, saved in Drafts |
+| `send_draft` | send | sends a draft: held about ten seconds first |
+| `undo_send` | organize | takes a held send back to a draft |
+| `status` | read | each account's state, OpenCode, the Macs, and what this agent may do |
+| `run_command` | by command | any engine command, in this document's shape; each needs the tier of what it does |
+| `service` | by route | the routes Settings uses for Macs, remote access and devices; never `/api/password` or `/api/agents` |
+| `add_account` | manage | Google or Microsoft: answers the sign-in link for the person to open, at once |
+| `sign_in_status` | read | how that sign-in went |
+| `list_hooks`, `set_hooks` | read, manage | what runs when new mail comes in (below) |
+| `list_actions`, `set_actions` | read, manage | the person's own buttons in the app (below) |
+
+From a shell, `inboxctl --profile P tool NAME '{"…":…}'` runs any of these as the client "inboxctl", held to its tier like any other.
+
+Several Macs: each Mac's agents, and what each may do, are that Mac's own. What an agent changes goes through this Mac's engine, which hands it on as the app's changes are; a send goes from this Mac.
+
+### Hooks: when new mail comes in
+
+A hook runs something once for each new message it matches: a command on this Mac, a POST to a loopback URL, or a prompt to an OpenCode session on this Mac. They are kept in the profile's `hooks.json`, written by the person or by an agent allowed to change the setup (`set_hooks`):
+
+    {"hooks":[
+      {"name":"Ana to my session","when":{"from":"ana@example.com"},
+       "run":{"opencode":{"session":"ses_…","prompt":"Ana wrote; summarise it for me."}}},
+      {"name":"Invoices","when":{"search":"subject:invoice"},"run":{"command":["/usr/local/bin/file-invoice"]}},
+      {"name":"Everything","when":{},"run":{"url":"http://127.0.0.1:8123/mail"},"off":false}]}
+
+`when` matches on every key it has: `from` (an address, or `@domain`), `label` (a label or folder, by name or id), `search` (the app's search words), `important` (true: Important; false: Other); none matches every new message. New mail is the engine's arrivals (unread, in an inbox, after the account first caught up, never the person's own), so a hook fires on the Mac that fetched the message from its server, never on one that copied it from another Mac: once in the whole set of Macs. Nothing fires for mail that came before a hook existed.
+
+A command gets `{"hook","message":{"conversation","account","message","from","address","subject","preview","arrived"}}` on stdin and `INBOX_RUN_KEY` in its environment, a minute to finish, and is never started twice for one message. A URL gets the same JSON as a POST with an `Idempotency-Key` that is the same on a retry. An OpenCode session is told the hook's `prompt`, then who wrote, the subject, the start of the message and its conversation id (to read with `read_conversation`); `"session":"new"` starts one each time. OpenCode is found through its own registration on this Mac, and is only used once the person has pressed Connect in Settings › OpenCode: until then the firing waits (for up to a day). What provably didn't arrive (nothing listening, the program couldn't start, OpenCode not running) is tried again after 30 s, 2 min, 10 min, 1 h and 6 h; what may have run is never run again by itself (a command found running when the service stopped is "Not sure it ran"). The last 200 firings are in `hooks-log.json`; `list_hooks` and Settings › Agents show them.
+
+### Actions: the person's own buttons
+
+Actions show in the app as if built in: ⌘K, a conversation's right-click menu and the open conversation's More. They are declared in the profile's `actions.json` in the providers' declared-actions vocabulary (docs/adapters-design.md §6), by the person or by an agent allowed to change the setup (`set_actions`):
+
+    {"actions":[
+      {"id":"me.summarize","version":1,"name":"Summarize in OpenCode","target":"entry","effect":"read",
+       "show":["menu","row","reader"],"run":{"opencode":{"session":"new","prompt":"Summarize this for me."}}},
+      {"id":"me.file","name":"File in my tracker","target":"selection","effect":"desired_set",
+       "run":{"command":["/usr/local/bin/file-mail"]}}]}
+
+`id` is namespaced (`inbox.` is the built-ins'), `target` is `entry` (one conversation) or `selection` (one or more), `show` is any of `menu`, `row`, `reader` (all by default), `run` is a hook's (a command, a loopback URL, an OpenCode session). `key` (optional) runs it on the row under the pointer, or the picks: a letter or digit, alone, with `shift+`, or with `cmd+shift+` (⌘ alone is the Mac's menus'); Crypt's own keys and another action's are refused with a sentence. `hover: true` puts it under the pointer beside Done and Remind me (the first two that ask; the rest stay in the menus), saying `label` (14 characters at most) when its name is longer. Only `read` and `desired_set` effects run from a file for now. Built in, always first: `inbox.send-to-opencode` (Send to OpenCode: a new session gets the conversations; offered, under the pointer too, once Settings › OpenCode is connected) and `inbox.copy-markdown` (Copy as Markdown).
+
+`GET /api/agents/actions` (local) lists them with `kind` and `available` (and `why` when not); `POST /api/agents/actions/{id}/run` with `{"conversations":[ids]}` runs one once and answers `{"ok","result"}` (and `copy` for Copy as Markdown). A command gets `{"action","version","conversations":[…]}` on stdin, each conversation as `read_conversation` answers it; a URL gets it as a POST; an OpenCode session is told the prompt and the conversations as Markdown. A press is the person's consent and runs once; it is never tried again by itself.
+

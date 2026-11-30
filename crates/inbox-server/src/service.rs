@@ -186,6 +186,7 @@ async fn serve(
     registration: &Registration,
 ) -> i32 {
     let mesh = Mesh::start(served, &places);
+    crate::agents::start(served, profile);
     let app = http::router(served.clone());
     let (close, closing) = watch::channel(false);
     let mut serving = JoinSet::new();

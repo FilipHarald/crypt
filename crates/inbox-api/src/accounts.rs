@@ -34,6 +34,18 @@ pub struct ImapInput {
     pub password: Zeroizing<String>,
     pub test_ca: Option<PathBuf>,
     pub fixture_secret_file: bool,
+    /// The outgoing server the address's discovery named (Discovery.smtp): set up with the same
+    /// sign-in as the account is added, where it is the account's own server. None: the engine
+    /// looks it up itself.
+    #[serde(default)]
+    pub smtp: Option<SmtpServer>,
+}
+/// An outgoing (submission) server, as discovered.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SmtpServer {
+    pub host: String,
+    pub port: u16,
+    pub tls: Tls,
 }
 /// Only the configuration path is persisted; the client secret is read on demand.
 #[derive(Serialize, Deserialize)]
@@ -377,6 +389,12 @@ pub struct Account {
     /// identities check (inboxctl delivery-check --identities). A gone address is here only.
     pub identity_facts: Vec<IdentityFact>,
     pub write_rights: WriteRights,
+    /// The send check Inbox runs by itself once the account can send (to the account's own
+    /// address, before anything of the person's goes) didn't pass: why, from its last try. It is
+    /// tried again by itself; the person's messages wait for it. None: passed, under way, or not
+    /// needed.
+    #[serde(default)]
+    pub send_check_failed: Option<Fault>,
     pub backfill: BackfillState,
     pub last_checked_ms: Option<i64>,
     pub info: AccountInfo,

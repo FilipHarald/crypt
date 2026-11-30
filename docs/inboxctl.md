@@ -13,7 +13,7 @@ inboxctl --profile "$FIXTURE_PROFILE" --fixture capabilities lab --expect remote
 
 The CLI prompts without echo on a terminal or reads one password from stdin. There is no password argument or environment variable. Ordinary accounts use the OS credential store and system certificate verification. `--tls starttls` requires a positive STARTTLS capability and a successful verified upgrade **before login**; no downgrade. GreenMail 2.1.14's IMAP port did not advertise STARTTLS. This gate exercised the implicit TLS path and STARTTLS refusal, not a successful upgrade.
 
-Use a fresh, disposable `FIXTURE_PROFILE`. `--fixture` marks it at creation and refuses an existing unmarked profile. The marker persists on reopen. Every fixture uses one mode-0600 file per credential on Unix: there is no keychain fallback, including refresh, reauthorization, recovery and removal. Recreate old verification profiles that saved credentials in the keychain; Inbox does not read those credentials to migrate them. The older IMAP `--fixture-secret-file` flag is redundant; test CAs and fixture secrets require loopback. `account remove NAME` removes the credential and replica locally; it does not contact the server.
+Use a fresh, disposable `FIXTURE_PROFILE`. `--fixture` marks it at creation and refuses an existing unmarked profile. The marker persists on reopen. Every fixture uses one mode-0600 file per credential on Unix: there is no keychain fallback, including refresh, reauthorization, recovery and removal. Recreate old verification profiles that saved credentials in the keychain; Crypt does not read those credentials to migrate them. The older IMAP `--fixture-secret-file` flag is redundant; test CAs and fixture secrets require loopback. `account remove NAME` removes the credential and replica locally; it does not contact the server.
 
 ## Automated verification: sync and read
 
@@ -61,7 +61,7 @@ CFG="$HOME/.config/inbox-dev/google-oauth.env"
   --oauth-config "$CFG" --access read-only --paste
 ```
 
-Open **the URL printed by Inbox** in your browser. Choose the intended Workspace account and grant read-only Gmail access. Paste the **full redirected URL** beginning with the configured redirect (for inbox-sdk: `http://localhost:8788/v1/oauth/google/callback?`) into the waiting CLI. Keep both `code` and `state` intact. If the program on that port replaces the address bar, enable the browser's Network panel with “Preserve log” before consent, then copy the **request URL of that callback**. The CLI hides input on a terminal. The original add command must report `saved=true` before proceeding.
+Open **the URL printed by Crypt** in your browser. Choose the intended Workspace account and grant read-only Gmail access. Paste the **full redirected URL** beginning with the configured redirect (for inbox-sdk: `http://localhost:8788/v1/oauth/google/callback?`) into the waiting CLI. Keep both `code` and `state` intact. If the program on that port replaces the address bar, enable the browser's Network panel with “Preserve log” before consent, then copy the **request URL of that callback**. The CLI hides input on a terminal. The original add command must report `saved=true` before proceeding.
 
 ```sh
 "$CTL" --profile "$P" capabilities workspace --expect remote_writes=false
@@ -74,7 +74,7 @@ if [ -n "$THREAD" ]; then
 fi
 ```
 
-Counts are for the **locally synced** portion; the two-page command does not promise full coverage. Safe show prints identifiers, label IDs, MIME types, sizes, counts and cache status, never subjects, senders, filenames or message text. It retrieves text for one message without marking it read. Without `--safe`, show is the normal plaintext reader. To continue backfill later: `"$CTL" --profile "$P" sync workspace --until-caught-up`. To reauthorise, rerun the **same add command with the same name**. Inbox checks the provider address and replaces the keychain grant without creating a second mailbox.
+Counts are for the **locally synced** portion; the two-page command does not promise full coverage. Safe show prints identifiers, label IDs, MIME types, sizes, counts and cache status, never subjects, senders, filenames or message text. It retrieves text for one message without marking it read. Without `--safe`, show is the normal plaintext reader. To continue backfill later: `"$CTL" --profile "$P" sync workspace --until-caught-up`. To reauthorise, rerun the **same add command with the same name**. Crypt checks the provider address and replaces the keychain grant without creating a second mailbox.
 
 The config consists of `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI` as individual `KEY=VALUE` lines. Only the path is stored in the profile. The initial read-only connection requests `https://www.googleapis.com/auth/gmail.readonly`; `users.getProfile` supplies the address, so no OpenID, email or settings scopes are needed. Refresh tokens live in the OS credential store; access tokens live only in memory. Omitting `--paste` tries the exact registered loopback listener first and falls back to pasted completion if that port is occupied.
 
@@ -228,7 +228,11 @@ A profile from a newer build is refused before the engine starts: "profile is fr
 | `new-mail [--after N]` | arrivals and last (test mail only) |
 | `mail outgoing OP [--sync-first]` | waiting reason and time to the next try |
 | `mail draft-show ID --recipients` | To, Cc, Bcc addresses (test mail only) |
-| `unsubscribe ACCOUNT THREAD MESSAGE one-click\|mail` | the answer, or the refusal |
+| `senders` | Cleanup's groups (account, sender, conversations, unread, whether one can be unsubscribed from), then `groups= ms=` |
+| `screener on\|off` | the screener: on holds a first-time sender's mail to Important out of the inbox from now on; off puts back all it holds |
+| `screened` | the senders the screener holds, then `screener= senders=` |
+| `sender ACCOUNT ADDRESS keep\|yes\|no\|none` | the person's choice about a sender (Cleanup's keep, the screener's yes and no) |
+| `unsubscribe ACCOUNT THREAD MESSAGE one-click\|mail\|agent` | the answer, or the refusal (agent: OpenCode's agent finishes the list's page; needs OpenCode connected) |
 | `images list \| allow SENDER [--account A] [--added-ms N] \| forbid SENDER` | the list |
 | `reader ACCOUNT THREAD` | adds cut=, images_allowed, unsubscribe facts; parts add estimated=, too_large=, calendar/message facts |
 | `attachment …` | adds path= |
@@ -351,10 +355,10 @@ Fixture: `--api-base ORIGIN` goes after any of these that talk to Google (`googl
 | `directory` | Google accounts show `client=`, `can_send=` and `write_rights=` |
 | `google-client list` | each client with `internal=`, `domain=` and `client_id=` |
 
-On the installed app (quit Inbox first; the profile is locked while it runs):
+On the installed app (quit Crypt first; the profile is locked while it runs):
 
 ```sh
-CTL=/Applications/Inbox.app/Contents/Helpers/inboxctl
+CTL=/Applications/Crypt.app/Contents/Helpers/inboxctl
 P="$HOME/Library/Application Support/ly.anoma.inbox/profile"
 "$CTL" --profile "$P" delivery-check ACCOUNT ACCOUNT --allow-send
 "$CTL" --profile "$P" delivery-check ACCOUNT_A ACCOUNT_B --allow-send
@@ -392,11 +396,11 @@ Run `first-launch-plan` on the real profile with the app closed or open; it chan
 
 Every command declares what it may do with the credential store (`main.rs` `credential_policy`): read-only commands make no call at all.
 
-For Ryan, after round 9's adoption left items in the keychain (quit Inbox first):
+For Ryan, after round 9's adoption left items in the keychain (quit Crypt first):
 
 ```sh
-"/Applications/Inbox.app/Contents/Helpers/inboxctl" --profile "$HOME/Library/Application Support/ly.anoma.inbox/profile" keychain-orphans
-"/Applications/Inbox.app/Contents/Helpers/inboxctl" --profile "$HOME/Library/Application Support/ly.anoma.inbox/profile" keychain-orphans --remove
+"/Applications/Crypt.app/Contents/Helpers/inboxctl" --profile "$HOME/Library/Application Support/ly.anoma.inbox/profile" keychain-orphans
+"/Applications/Crypt.app/Contents/Helpers/inboxctl" --profile "$HOME/Library/Application Support/ly.anoma.inbox/profile" keychain-orphans --remove
 ```
 
 ## Round 12 commands
@@ -425,3 +429,14 @@ For Ryan, after round 9's adoption left items in the keychain (quit Inbox first)
 | `mail invitation A MESSAGE` | Also prints the kept answer (`answered=… stands=… changed=…`). |
 | `account add microsoft --name EXISTING …` | Signs a Microsoft account in again. |
 | `directory` | Also prints `ms_registration`; a Microsoft account's kind is `microsoft`. |
+
+## Agents
+
+| Command | What |
+|---|---|
+| `mcp` | MCP over stdio for an agent that starts it as its server, carried to the running service (docs/api.md "Agents (MCP)") |
+| `tool NAME [JSON]` | one MCP tool, as the client "inboxctl"; prints its structured answer, or why it was refused (exit 1) |
+| `agents` | the clients that have connected: `client= name= send= manage= seen_ms=` |
+| `agents allow CLIENT send\|manage` | lets one send mail, or change the setup; only at a terminal, where it asks you to type the client's name |
+| `agents stop CLIENT send\|manage` · `agents forget CLIENT` | takes it back; forgets the client |
+

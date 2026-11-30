@@ -7,6 +7,7 @@ use super::*;
 use inbox_api::{OpenCode, OpenCodeModel, OpenCodeProblem};
 use inbox_store::verdict::{Letter, Link, Verdict};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 /// A call's deadline: the server is this Mac's or the tailnet's, and a decision takes 130-170 ms.
@@ -150,9 +151,9 @@ fn provider() -> String {
 /// One connection, as long as the server answers with it.
 #[derive(Clone)]
 pub(super) struct Client {
-    http: reqwest::Client,
-    base: String,
-    password: Zeroizing<String>,
+    pub(super) http: reqwest::Client,
+    pub(super) base: String,
+    pub(super) password: Zeroizing<String>,
 }
 /// Why a call gave no answer.
 enum Refused {
@@ -176,18 +177,18 @@ pub(super) enum Failed {
 pub(super) struct Open {
     /// As kept: on or not, the address, the model and those offered, the free tier's end, and
     /// when it began.
-    link: Link,
-    client: Option<Client>,
+    pub(super) link: Link,
+    pub(super) client: Option<Client>,
     /// This Mac's registration can't be read: OpenCode isn't running here.
     absent: bool,
     /// Why the last connect was refused.
     problem: Option<OpenCodeProblem>,
-    retry_at: Instant,
+    pub(super) retry_at: Instant,
     backoff: Duration,
     /// Messages asked in this run that got no answer: never asked twice.
     asked: BTreeSet<(String, String)>,
     /// Bumped on every connect and disconnect: an answer that comes after one is dropped.
-    generation: u64,
+    pub(super) generation: Arc<AtomicU64>,
     /// Read now rather than at the next poll (just connected, or a batch filled).
     immediate: bool,
 }
@@ -210,13 +211,13 @@ impl Open {
             retry_at: Instant::now(),
             backoff: BACKOFF_FROM,
             asked: BTreeSet::new(),
-            generation: 0,
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
     fn models(&self) -> Vec<OpenCodeModel> {
         self.link.models.lines().filter_map(parse_model).collect()
     }
-    fn model(&self) -> Option<OpenCodeModel> {
+    pub(super) fn model(&self) -> Option<OpenCodeModel> {
         self.link.model.as_deref().and_then(parse_model)
     }
     fn back_off(&mut self) {
@@ -390,7 +391,7 @@ fn local() -> Option<(String, Zeroizing<String>)> {
     None
 }
 
-fn http() -> Option<reqwest::Client> {
+pub(super) fn http() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
         // A redirect would carry the password somewhere else.
@@ -400,7 +401,7 @@ fn http() -> Option<reqwest::Client> {
 }
 
 /// An answer's body, read up to the cap; a longer one is no answer.
-async fn body(mut r: reqwest::Response) -> Option<Vec<u8>> {
+pub(super) async fn body(mut r: reqwest::Response) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(chunk) = r.chunk().await.ok()? {
         if out.len() + chunk.len() > LIMIT {
@@ -503,7 +504,7 @@ async fn read(
 
 /// The server's Retry-After (seconds, or an HTTP date), in milliseconds; an hour when it says
 /// nothing this can read.
-fn retry_after(r: &reqwest::Response) -> i64 {
+pub(super) fn retry_after(r: &reqwest::Response) -> i64 {
     let Some(v) = r
         .headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -648,8 +649,7 @@ impl Worker {
             self.reply(id, Ok(Answer::OpenCode(status)));
             return;
         }
-        self.open.generation += 1;
-        let generation = self.open.generation;
+        let generation = self.open.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let optional = password.filter(|p| !p.is_empty());
         let typed = address.is_some();
         self.jobs.spawn(async move {
@@ -683,7 +683,7 @@ impl Worker {
         typed: bool,
         result: std::result::Result<(Client, Vec<OpenCodeModel>), Failed>,
     ) {
-        if generation != self.open.generation {
+        if generation != self.open.generation.load(Ordering::SeqCst) {
             // Connected or disconnected since: nothing of this attempt.
             return;
         }
@@ -766,7 +766,7 @@ impl Worker {
     /// Stop at once: no call is made from now on, and every verdict kept here goes, so today's
     /// rules are back the next time the list is read.
     pub(super) fn open_disconnect(&mut self) -> Result<Answer> {
-        self.open.generation += 1;
+        self.open.generation.fetch_add(1, Ordering::SeqCst);
         self.open.client = None;
         if let Some(address) = self.open.link.address.clone() {
             let host = reqwest::Url::parse(&address)
@@ -982,7 +982,7 @@ impl Worker {
     }
     /// The client to call through: this Mac's own server read again now (a restarted OpenCode has
     /// a new password), or a typed one's password from the credential store.
-    fn ensure_client(&mut self) -> bool {
+    pub(super) fn ensure_client(&mut self) -> bool {
         if self.open.client.is_some() {
             return true;
         }
@@ -1015,5 +1015,79 @@ impl Worker {
             password,
         });
         true
+    }
+}
+
+/// A question the person asked (know.rs), written by the server's model: the connection to write
+/// with, while OpenCode is connected here.
+impl Worker {
+    pub(super) fn open_writer(&mut self) -> Option<Client> {
+        if !self.open.link.on || self.path == NetworkPath::Offline {
+            return None;
+        }
+        if self.open.client.is_none() && !self.ensure_client() {
+            return None;
+        }
+        self.open.client.clone()
+    }
+}
+/// How long a written answer may take: the server's default model, not a decision's 150 ms.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+#[derive(serde::Serialize)]
+struct Write<'a> {
+    prompt: &'a str,
+}
+#[derive(serde::Deserialize)]
+struct Written {
+    data: WrittenText,
+}
+#[derive(serde::Deserialize)]
+struct WrittenText {
+    text: String,
+}
+/// One stateless generation with the server's own default model (generate/text). None for
+/// anything but an answer: the server away, a refusal, a fault, or an unknown shape.
+pub(super) async fn write_text(c: &Client, prompt: &str) -> Option<String> {
+    let bytes = serde_json::to_vec(&Write { prompt }).ok()?;
+    let r = c
+        .http
+        .post(format!("{}/api/experimental/generate/text", c.base))
+        .basic_auth("opencode", Some(c.password.as_str()))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .timeout(WRITE_TIMEOUT)
+        .body(bytes)
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let body = body(r).await?;
+    serde_json::from_slice::<Written>(&body).ok().map(|w| w.data.text)
+}
+/// A rule reading uses the connected client's deadline and response cap, without changing
+/// the mail classifier's backoff or quota state.
+pub(super) async fn decision_rows(c: &Client, ask: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let response = c.http.post(format!("{}/api/experimental/generate/decisions", c.base))
+        .basic_auth("opencode", Some(c.password.as_str()))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(ask).ok()?).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut reply: serde_json::Value = serde_json::from_slice(&body(response).await?).ok()?;
+    match reply.pointer_mut("/data/answers")?.take() {
+        serde_json::Value::Array(rows) => Some(rows),
+        _ => None,
+    }
+}
+impl Worker {
+    /// The connected OpenCode server's address and password, for its agent (worker/unsub_agent.rs):
+    /// None while OpenCode isn't connected, or this Mac's own server can't be found.
+    pub(super) fn open_agent(&mut self) -> Option<(String, Zeroizing<String>)> {
+        if !self.open.link.on || self.open.client.is_none() && !self.ensure_client() {
+            return None;
+        }
+        self.open.client.as_ref().map(|c| (c.base.clone(), c.password.clone()))
     }
 }

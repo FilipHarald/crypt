@@ -6,7 +6,7 @@
 #
 # PROFILE_DIR is a profile folder (the one holding inbox.sqlite), e.g.
 # "~/Library/Application Support/ly.anoma.inbox/profile". The second argument is the build to
-# try: an Inbox.app (its Contents/Helpers/inboxctl is used) or an inboxctl binary.
+# try: a Crypt.app (its Contents/Helpers/inboxctl is used) or an inboxctl binary.
 #
 # The profile given is never touched: the script refuses while anything has it open, copies its
 # files as they are into a private (0700) temporary folder, makes a clean copy from that with
@@ -234,11 +234,11 @@ if [ "$plan" = yes ]; then
     backup="$data/profile-backup-$stamp-schema$version"
     sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
     echo "# Install plan for $src (schema $version, oldest reader $reader)."
-    [ -z "$open_by" ] || echo "# The profile is open now (process ${open_by% }): quit Inbox and any inboxctl first."
+    [ -z "$open_by" ] || echo "# The profile is open now (process ${open_by% }): quit Crypt and any inboxctl first."
     echo "# Nothing below has been run. Copy and run each block yourself, in order."
     echo
-    echo "# 1. Quit Inbox and make sure nothing holds the profile (no output from lsof):"
-    echo "osascript -e 'quit app \"Inbox\"'"
+    echo "# 1. Quit Crypt and make sure nothing holds the profile (no output from lsof):"
+    echo "osascript -e 'quit app id \"ly.anoma.inbox\"'"
     echo "lsof -- $(sq "$db") $(sq "$src/owner.lock")"
     echo
     echo "# 2. Back the profile up, whole, beside it (the mail, drafts and the write-ahead log):"
@@ -246,18 +246,18 @@ if [ "$plan" = yes ]; then
     echo "sqlite3 $(sq "$backup/inbox.sqlite") 'PRAGMA integrity_check'   # must print: ok"
     echo
     echo "# 3. Check the new build against it, then install it:"
-    echo "scripts/check-migration.sh $(sq "$src") $(sq "${2:-/path/to/new/Inbox.app}")"
+    echo "scripts/check-migration.sh $(sq "$src") $(sq "${2:-/path/to/new/Crypt.app}")"
     echo
-    echo "# To go back to the build you had (only if you need to): quit Inbox, set the opened"
+    echo "# To go back to the build you had (only if you need to): quit Crypt, set the opened"
     echo "# profile aside (it's kept, never deleted), put the backup in its place, open the older build."
-    echo "osascript -e 'quit app \"Inbox\"'"
+    echo "osascript -e 'quit app id \"ly.anoma.inbox\"'"
     echo "mv $(sq "$src") $(sq "$data/profile-after-$stamp")"
     echo "ditto $(sq "$backup") $(sq "$src")"
     echo "# Mail that arrived after the backup is fetched again from the server. Drafts written"
     echo "# after it are in the set-aside profile, not in the restored one."
     exit 0
 fi
-[ -z "$open_by" ] || die "the profile is open (process ${open_by% }): quit Inbox and any inboxctl first"
+[ -z "$open_by" ] || die "the profile is open (process ${open_by% }): quit Crypt and any inboxctl first"
 
 ctl=$2
 build="an inboxctl binary (not a bundle: no build number)"

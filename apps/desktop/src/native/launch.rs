@@ -215,7 +215,7 @@ fn damaged(s: &mut App, dir: &Path, file: &Path) {
             Some(0) => {
                 let aside = aside(dir);
                 let confirm = format!(
-                    "Inbox moves its damaged folder to {} and keeps it there; nothing is deleted. Then it opens with no accounts: add yours again and their mail downloads again.\n\nDrafts and messages waiting to send that were only on {} stay in that folder; they won't be in Inbox.",
+                    "Crypt moves its damaged folder to {} and keeps it there; nothing is deleted. Then it opens with no accounts: add yours again and their mail downloads again.\n\nDrafts and messages waiting to send that were only on {} stay in that folder; they won't be in Crypt.",
                     aside.display(),
                     w::THIS_COMPUTER
                 );
@@ -231,7 +231,7 @@ fn damaged(s: &mut App, dir: &Path, file: &Path) {
                     }
                     Err(e) => {
                         log(&format!("couldn't set the damaged folder aside: {e}"));
-                        let why = format!("Inbox couldn't move {} ({e}). Nothing was changed. Move it somewhere else yourself, then open Inbox again.", dir.display());
+                        let why = format!("Crypt couldn't move {} ({e}). Nothing was changed. Move it somewhere else yourself, then open Crypt again.", dir.display());
                         ask_dialog(w::CANNOT_OPEN, &why, &["Quit"]);
                     }
                 }

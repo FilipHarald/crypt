@@ -9,7 +9,7 @@
 # (read-only), and runs the app once with --version, which exits before any window, store or
 # keychain call (a throwaway profile and HOME are given all the same).
 set -uo pipefail
-app=${1:-target/Inbox.app}
+app=${1:-target/Crypt.app}
 team=9G68SMNHEU
 if [ "${2:-}" = --distributed ]; then team=5NZ4Q7NXJ4; fi
 app_id=ly.anoma.inbox

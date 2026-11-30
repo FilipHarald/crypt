@@ -13,6 +13,7 @@ use inbox_store::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::Arc,
 };
 pub(crate) fn scope(q: &ViewQuery) -> &str {
@@ -133,11 +134,35 @@ fn first_name(name: &str) -> &str {
     }
     name.split_whitespace().next().unwrap_or(name)
 }
-fn summary(c: Card, fresh: bool, a: p::Addresses, owners: &Owners) -> Summary {
-    summary_in(c, fresh, a, owners, false)
+/// The age range a row's newest message is read for the impostor guard in: under two hours old and
+/// no more than 65 minutes ahead (the app shows a code for an hour and accepts a row five minutes
+/// ahead; a client's clock may be an hour ahead of the engine's).
+const CODE_FRESH: Range<i64> = -65 * 60 * 1000..2 * 60 * 60 * 1000;
+/// The words every code phrase in glance.rs's PHRASES has (each has "code" or "password"), plus
+/// "otp": a row whose subject and preview have none of them cannot show a sign-in code, so the
+/// guard is not asked about it. A necessary condition, never the rule itself.
+const CODE_WORDS: &[&str] = &["code", "password", "otp"];
+/// Whether `s` has one of CODE_WORDS, ASCII case-insensitively and without a copy.
+fn says_code(s: &str) -> bool {
+    let b = s.as_bytes();
+    CODE_WORDS.iter().any(|w| b.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes())))
+}
+/// The impostor guard's verdict on a row that could show a sign-in code: its newest message is
+/// fresh enough, and its own subject or preview (as the app reads them) says code. The reader's
+/// own reading (read.rs), its stored text included, so the list and the reader agree; a store
+/// error fails the list as any other read does. None for every other row.
+fn impostor_of(st: &Store, c: &Card, now_ms: i64, owners: &Owners) -> Result<Option<Impostor>, Fault> {
+    if !CODE_FRESH.contains(&(now_ms - c.date)) || !(says_code(&c.subject) || says_code(&c.preview)) {
+        return Ok(None);
+    }
+    let own: Vec<String> = owners.get(&c.account).map(|o| o.iter().cloned().collect()).unwrap_or_default();
+    Ok(crate::read::newest_impostor(st, &c.account, &c.id, &own)?)
+}
+fn summary(st: &Store, c: Card, now_ms: i64, fresh: bool, a: p::Addresses, owners: &Owners) -> Result<Summary, Fault> {
+    summary_in(st, c, now_ms, fresh, a, owners, false)
 }
 /// A row. In Sent and Drafts (`sent`) it names who the mail went to and never reads as unread.
-fn summary_in(mut c: Card, fresh: bool, a: p::Addresses, owners: &Owners, sent: bool) -> Summary {
+fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses, owners: &Owners, sent: bool) -> Result<Summary, Fault> {
     use inbox_store::text;
     let own = owners.get(&c.account);
     let mine = |p: &p::Person| {
@@ -208,7 +233,8 @@ fn summary_in(mut c: Card, fresh: bool, a: p::Addresses, owners: &Owners, sent: 
         .join(", ");
     c.sender = text::best_name(&c.sender, c.sender_address.as_deref());
     c.preview = text::preview(&c.preview, 300);
-    Summary {
+    let impostor = impostor_of(st, &c, now_ms, owners)?;
+    Ok(Summary {
         key: Key::new(&c.account, &c.id),
         facts: c,
         fresh,
@@ -216,7 +242,8 @@ fn summary_in(mut c: Card, fresh: bool, a: p::Addresses, owners: &Owners, sent: 
         participants,
         people,
         mailboxes: a.boxes,
-    }
+        impostor,
+    })
 }
 #[allow(clippy::large_enum_variant, reason = "short-lived values of a list page, built and consumed once")]
 enum Segment {
@@ -696,7 +723,7 @@ pub(crate) fn view(
                         let addr = addresses
                             .remove(&(c.account.clone(), c.id.clone()))
                             .ok_or(Fault::Invalid)?;
-                        let row = summary_in(c, fresh && !sent_scope, addr, &owners, sent_scope);
+                        let row = summary_in(st, c, clock.now_ms, fresh && !sent_scope, addr, &owners, sent_scope)?;
                         rows.push(if let Some(id) = member {
                             Row::Member {
                                 row,
@@ -768,11 +795,12 @@ pub(crate) fn summaries(st: &Store, scope: &str, keys: &[Key]) -> Result<Vec<Sum
     let pairs: Vec<(String, String)> = keys.iter().take(500).map(|k| (k.account.clone(), k.id.clone())).collect();
     let cards: Vec<_> = st.cards_for(scope, &pairs)?.into_iter().map(|c| { let u = c.unread; (c, u) }).collect();
     let mut addr = st.page_addresses(&cards)?;
+    let now = LocalClock::now().now_ms;
     cards
         .into_iter()
         .map(|(c, u)| {
             let a = addr.remove(&(c.account.clone(), c.id.clone())).ok_or(Fault::Invalid)?;
-            Ok(summary(c, u, a, &owners))
+            summary(st, c, now, u, a, &owners)
         })
         .collect()
 }
@@ -789,11 +817,12 @@ fn hit_rows(st: &Store, hits: &[inbox_store::search::Hit]) -> Result<Vec<Summary
         }
     }
     let mut addr = st.page_addresses(&cards)?;
+    let now = LocalClock::now().now_ms;
     cards
         .into_iter()
         .map(|(c, u)| {
             let a = addr.remove(&(c.account.clone(), c.id.clone())).ok_or(Fault::Invalid)?;
-            Ok(summary(c, u, a, &owners))
+            summary(st, c, now, u, a, &owners)
         })
         .collect()
 }
@@ -967,13 +996,14 @@ pub(crate) fn preview(
     )?;
     let owners = owners(st, &st.catalog()?.accounts)?;
     let mut addr = st.page_addresses(&cards)?;
+    let now = LocalClock::now().now_ms;
     let members = cards
         .into_iter()
         .map(|(c, f)| {
             let a = addr
                 .remove(&(c.account.clone(), c.id.clone()))
                 .ok_or(Fault::Invalid)?;
-            Ok(summary(c, f, a, &owners))
+            summary(st, c, now, f, a, &owners)
         })
         .collect::<Result<_, Fault>>()?;
     Ok(Answer::StackMembers {

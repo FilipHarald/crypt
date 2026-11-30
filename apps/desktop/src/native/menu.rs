@@ -72,9 +72,10 @@ const UNARCHIVE: usize = 23;
 const REMIND: usize = 24;
 const SPAM: usize = 25;
 const SEND_DONE: usize = 26;
+const SHORTCUTS: usize = 27;
 
 /// Their keys are `mail::commands`' own (the first each command lists, or the one a Mac shows).
-const KEYED: [Keyed; 27] = [
+const KEYED: [Keyed; 28] = [
     keyed("reply", "Message", w::REPLY, ch('r'), "r", |e| matches!(e, Event::Compose(Mode::Reply))),
     keyed("reply-all", "Message", w::REPLY_ALL, ch('a'), "a", |e| matches!(e, Event::Compose(Mode::ReplyAll))),
     keyed("forward", "Message", w::FORWARD, ch('f'), "f", |e| matches!(e, Event::Compose(Mode::Forward))),
@@ -103,6 +104,7 @@ const KEYED: [Keyed; 27] = [
     keyed("remind", "Message", w::REMIND, ch('h'), "h", |e| matches!(e, Event::CommandsWith(v) if v.starts_with("Remind"))),
     keyed("spam", "Message", w::SPAM, ch('!'), "shift+1", |e| matches!(e, Event::Spam(true))),
     keyed("send-done", "Message", w::SEND_DONE, Hotkey { key: K::Enter, shift: true, primary: true }, "mod+shift+enter", |e| matches!(e, Event::SendAndDone)),
+    keyed("keyboard-shortcuts", "Help", w::KEYBOARD_SHORTCUTS, ch('?'), "shift+/", |e| matches!(e, Event::ToggleShortcuts)),
 ];
 
 /// Runs the command item `I`'s key runs, as pressing it would.
@@ -112,7 +114,7 @@ fn run_keyed<const I: usize>(s: &mut App, tx: &mut Tx) {
     }
 }
 
-const RUN_KEYED: [Act; 27] = [
+const RUN_KEYED: [Act; 28] = [
     run_keyed::<0>,
     run_keyed::<1>,
     run_keyed::<2>,
@@ -140,6 +142,7 @@ const RUN_KEYED: [Act; 27] = [
     run_keyed::<24>,
     run_keyed::<25>,
     run_keyed::<26>,
+    run_keyed::<27>,
 ];
 
 /// The menus as last given to Rune.
@@ -278,7 +281,7 @@ pub(super) fn run_ctrl_chord(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> b
     if !ev.mods.cmd || ev.mods.alt || tx.key_repeat() {
         return false;
     }
-    let sheet = matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. });
+    let sheet = matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. } | crate::mail::Overlay::Rule { .. } | crate::mail::Overlay::Shortcuts);
     let looks = !sheet || (matches!(s.mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && s.mail.directory().none());
     // Quit and Close Window stay on under a sheet, as their items do.
     if !ev.mods.shift && ev.is_command('q') {
@@ -377,7 +380,7 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     // A sheet over the window (Settings, Add Account, the first run's): only what still makes
     // sense under it stays on (About, Settings…, Quit, the window's own items, and Edit's for
     // typing in its fields); everything that would act on the mail behind it is off.
-    let sheet = matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. });
+    let sheet = matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. } | crate::mail::Overlay::Rule { .. } | crate::mail::Overlay::Shortcuts);
     let free = shown && !sheet;
     // The first run's page isn't over any mail: how the window looks is still the person's.
     let looks = !sheet || (matches!(s.mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && s.mail.directory().none());
@@ -400,13 +403,13 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     let mut out = vec![
         // Inbox (the app menu). Rune puts these right after About, which winit made and
         // `inbox_mac::tidy_menus` hides in favour of this one.
-        Item::new(AppMenu, "about", "About Inbox", about),
+        Item::new(AppMenu, "about", "About Crypt", about),
         Item::separator(AppMenu),
         Item::new(AppMenu, "settings", "Settings…", open_settings).key("mod+comma"),
         // ⌘Q through the window like any key, so what was typed just before is in its field when
         // the draft is saved; then the app quits. AppKit's own Quit (hidden, `tidy_menus`) stays
         // for the Dock, logout and shutdown.
-        Item::new(AppMenu, "quit", "Quit Inbox", quit).key("mod+q").after("terminate:"),
+        Item::new(AppMenu, "quit", "Quit Crypt", quit).key("mod+q").after("terminate:"),
         // File
         Item::new(Menu("File"), "new-message", "New Message", new_message_item).key("mod+n").on(new_message),
         // The composer's own Attach (its button, ⇧⌘A), only while a message is being written.
@@ -498,9 +501,9 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
         out.push(keyed(i));
     }
     // Only while the conversation offers it (a message with a List-Unsubscribe the person hasn't
-    // used yet); no key, as in the command menu.
+    // used yet); ⌘U, as in the command menu.
     let unsubscribe = commands.iter().any(|c| matches!(c.event, Event::Unsubscribe(_))) && shown;
-    out.push(Item::new(Menu("Message"), "unsubscribe", w::title(w::UNSUBSCRIBE, false), unsubscribe_item).on(!sheet && unsubscribe));
+    out.push(Item::new(Menu("Message"), "unsubscribe", w::title(w::UNSUBSCRIBE, false), unsubscribe_item).key("mod+u").on(!sheet && unsubscribe));
     out.push(Item::separator(Menu("Message")));
     for i in [ARCHIVE, UNARCHIVE, REMIND, DELETE, SPAM, LABEL, MOVE] {
         if i != LABEL || labels_here {
@@ -521,8 +524,13 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     out.push(Item::separator(Menu("Window")));
     out.push(Item::new(Menu("Window"), "bring-all-to-front", "Bring All to Front", bring_all_to_front));
 
+    // Help: the keyboard shortcuts sheet.
+    out.push(keyed(SHORTCUTS));
+
     // The Dock icon's menu.
     out.push(Item::new(Dock, "dock-new-message", "New Message", new_message_item).on(new_message));
+    // Under Forward, while the command menu offers it.
+    out.push(Item::new(Menu("Message"), "forward-attachment", w::title(w::FORWARD_ATTACHMENT, false), forward_attachment).after("forward").on(!sheet && find(&Event::ForwardAttachment).is_some()));
     (out, places)
 }
 
@@ -537,7 +545,7 @@ fn about(s: &mut App, _: &mut Tx) {
     }
     // "Version 0.1.0 (1234) · abc1234": the whole line as the application version, and an empty
     // build version so AppKit adds no parentheses of its own.
-    inbox_mac::about("Inbox", &super::version(), "");
+    inbox_mac::about("Crypt", &super::version(), "");
 }
 
 /// "Undo Archive": what Z takes back next, by its notice's words; "Undo" in a text field.
@@ -800,4 +808,8 @@ fn bring_all_to_front(s: &mut App, _: &mut Tx) {
     if !s.native.headless {
         inbox_mac::bring_all_to_front();
     }
+}
+
+fn forward_attachment(s: &mut App, tx: &mut Tx) {
+    mail(s, tx, Event::ForwardAttachment);
 }

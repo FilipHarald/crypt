@@ -284,8 +284,10 @@ impl Store {
     pub fn mail_pending(&self, a: &str) -> Result<bool> {
         Ok(self.db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM write_job j JOIN write_group g ON j.op=g.id WHERE g.a=?1 AND j.state IN {ACTIVE})"),[a],|r|r.get(0))?)
     }
+    /// The account's next job to send: Gmail with its modify grant on, IMAP (and Microsoft) with a
+    /// write policy, the person's "Allow changes" (round 12: on any profile, not only a test one).
     pub fn next_write(&self, a: &str, after: i64) -> Result<Option<Job>> {
-        let id=self.db.query_row("SELECT j.j FROM write_job j JOIN write_group g ON g.id=j.op JOIN accounts ac ON ac.id=g.a WHERE g.a=?1 AND ((ac.kind='google' AND EXISTS(SELECT 1 FROM modify_grant WHERE a=g.a AND enabled)) OR (ac.kind='imap' AND (SELECT fixture FROM profile) AND EXISTS(SELECT 1 FROM write_policy WHERE a=g.a))) AND j.j>?2 AND j.state IN ('queued','uncertain') AND NOT EXISTS(SELECT 1 FROM write_job k JOIN write_group h ON h.id=k.op WHERE h.a=g.a AND k.entry=j.entry AND k.j<j.j AND k.state IN ('uncertain','sending','waiting','queued','handed')) ORDER BY j.j LIMIT 1",params![a,after],|r|r.get(0)).optional()?;
+        let id=self.db.query_row("SELECT j.j FROM write_job j JOIN write_group g ON g.id=j.op JOIN accounts ac ON ac.id=g.a WHERE g.a=?1 AND ((ac.kind='google' AND EXISTS(SELECT 1 FROM modify_grant WHERE a=g.a AND enabled)) OR (ac.kind='imap' AND EXISTS(SELECT 1 FROM write_policy WHERE a=g.a))) AND j.j>?2 AND j.state IN ('queued','uncertain') AND NOT EXISTS(SELECT 1 FROM write_job k JOIN write_group h ON h.id=k.op WHERE h.a=g.a AND k.entry=j.entry AND k.j<j.j AND k.state IN ('uncertain','sending','waiting','queued','handed')) ORDER BY j.j LIMIT 1",params![a,after],|r|r.get(0)).optional()?;
         id.map(|n| self.job(n)).transpose()
     }
     /// Jobs that can go to Gmail in one messages.batchModify: the next job (as next_write picks
@@ -624,7 +626,9 @@ impl Store {
         let inverse = tx.last_insert_rowid();
         let mut n = 0;
         for j in jobs.iter().rev() {
-            let later:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM write_patch p JOIN write_job k ON k.j=p.j JOIN write_group g ON g.id=k.op WHERE g.a=?1 AND k.entry=?2 AND k.j>?3 AND k.state NOT IN ('canceled','conflict','rejected','gone','satisfied') AND p.field IN (SELECT field FROM write_patch WHERE j=?3))",params![a,j.entry,j.id],|r|r.get(0))?;
+            // A later change the person has undone, and the undo that took it back, cancel out:
+            // neither makes undoing this older change a conflict.
+            let later:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM write_patch p JOIN write_job k ON k.j=p.j JOIN write_group g ON g.id=k.op WHERE g.a=?1 AND k.entry=?2 AND k.j>?3 AND g.undone=0 AND (k.inverse IS NULL OR NOT EXISTS(SELECT 1 FROM write_job m JOIN write_group h ON h.id=m.op WHERE m.j=k.inverse AND m.j>?3 AND h.undone=1)) AND k.state NOT IN ('canceled','conflict','rejected','gone','satisfied') AND p.field IN (SELECT field FROM write_patch WHERE j=?3))",params![a,j.entry,j.id],|r|r.get(0))?;
             if matches!(
                 j.state.as_str(),
                 "satisfied" | "canceled" | "gone" | "conflict" | "rejected"

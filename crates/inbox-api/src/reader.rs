@@ -14,6 +14,8 @@ pub enum ContentState {
 pub enum UnsubscribeHow {
     OneClick,
     Mail,
+    /// The list has only a page: the OpenCode server's agent opens it in a browser and finishes it.
+    Agent,
 }
 /// Round 12: one invitation a message carries, with its start and end in the person's local
 /// time ("2026-12-03 09:30"; the original zone is in invitation.start.zone).
@@ -80,6 +82,25 @@ pub struct ReaderMessage {
     /// mx.google.com line. IMAP: the server's line when its authserv-id is under the server's
     /// own domain. None: not said, not aligned, or mail synced before round 7.
     pub authenticated_domain: Option<String>,
+    /// Round 24: the message looks like someone it isn't (the impostor guard). None for nearly
+    /// all mail, on purpose.
+    #[serde(default)]
+    pub impostor: Option<Impostor>,
+}
+/// Why a message looks like an impersonation (round 24), read on the server from the people the
+/// person writes to and what authenticated the message. Rare on purpose: a false alarm on
+/// honest mail teaches people to ignore the line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Impostor {
+    /// The sender's name is someone the person writes to, at another address; `usual` is the
+    /// address the person last wrote to them at.
+    Name { usual: String },
+    /// The sender's domain looks like `like` (a domain the person writes to, one of their own,
+    /// or a well-known one) without being it.
+    Lookalike { domain: String, like: String },
+    /// Nothing authenticated it as coming from `domain`, the person has never written to the
+    /// sender, and it asks for money (`money`) or for a password or a sign-in (`!money`).
+    Unverified { domain: String, money: bool },
 }
 /// One schema.org fact: a type kept (ViewAction, TrackAction, ConfirmAction, SaveAction, Order,
 /// ParcelDelivery, FlightReservation, EventReservation, Invoice), the sender's name for it, its

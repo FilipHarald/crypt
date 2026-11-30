@@ -34,10 +34,6 @@ if ! $dev; then
     mv "$next/app_bg.opt.wasm" "$next/app_bg.wasm"
 fi
 cp -R apps/web/site/. "$next/"
-# The Mac app's icon once there is one (docs/packaging.md), in place of the stand-in.
-if [ -f apps/desktop/assets/Inbox.png ]; then
-    for size in 180 192 512; do sips -z $size $size apps/desktop/assets/Inbox.png --out "$next/icons/icon-$size.png" >/dev/null; done
-fi
 # Faces fetched by the page only for a message that needs them: Noto and Nanum Gothic (OFL), and
 # Droid Sans Fallback (Apache 2.0: Chinese and Japanese), each held to its checksum.
 face() {

@@ -148,6 +148,8 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
         w::OPENCODE_SENDS.to_owned(),
         false,
     ));
+    c = c.child(note(k, "opencode-asks", w::OPENCODE_ASKS.to_owned(), false));
+    c = c.child(note(k, "opencode-drafts", w::OPENCODE_DRAFTS.to_owned(), false));
     if status.on {
         // What it is doing now: the model, or the free tier's end in its place.
         let now = mail.clock().now_ms;

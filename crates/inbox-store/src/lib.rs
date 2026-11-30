@@ -27,14 +27,23 @@ pub mod search;
 pub mod submission;
 pub mod text;
 pub mod unsubscribe;
+pub mod senders;
+pub mod screener;
 pub mod filing;
 pub mod images;
+pub mod know;
 pub use google::{GoogleAccount, PartMeta, same_google_address};
 pub mod local;
 pub mod projection;
 pub mod verdict;
+pub mod followup;
+pub mod quiet;
+pub mod writing;
+pub mod autopilot;
+pub mod files;
 pub use imap::ImapAccount;
 mod query;
+mod impostor;
 
 use inbox_source as s;
 pub use query::{BodyView, ReaderEntry, Row};
@@ -204,6 +213,9 @@ pub const TABLES: &[(&str, TableKind)] = {
         ("peer_label_seen", State), ("peer_entry_order", State), ("mail_verdict", State),
         ("request_done", State), ("write_origin", Precious), ("handed_term", Precious), ("mesh_account", Precious), ("relay_origin", Precious),
         ("mail_verdict_held", State), ("opencode", State),
+        ("followups", Precious), ("muted_conversation", Precious), ("blocked_sender", Precious), ("quiet_seen", State),
+        ("autopilot_rule", Precious), ("autopilot_run", State), ("autopilot_firing", State), ("autopilot_seen", State),
+        ("sender_choice", Precious), ("screener", Precious), ("screened", Precious),
     ]
 };
 /// Tables older versions made that this build drops when it opens their profile (all derived):
@@ -233,11 +245,11 @@ pub fn schema_report(dir: &Path) -> Result<Option<(i32, Option<i32>, Vec<(String
     Ok(Some((v, min, out)))
 }
 /// The oldest shape that can read each version (schema_compat.min_reader): 1: 1, 2: 2, 3: 3, 4: 3.
-pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3)];
+pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3)];
 /// Each schema version's table set, as a fingerprint of TABLES' names (shape_fingerprint).
 /// A build whose TABLES differ from its SCHEMA's entry refuses to start in debug builds: a
 /// table added or removed must raise SCHEMA and record the new shape here.
-pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906)];
+pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da)];
 /// FNV-1a over TABLES' names, sorted, one per line.
 pub fn shape_fingerprint() -> u64 {
     let mut names: Vec<&str> = TABLES.iter().map(|(n, _)| *n).collect();
@@ -289,8 +301,19 @@ pub fn space_probe(dir: &Path) -> bool {
 /// from), with the feed's marks, imported pages, peers, request keys and handed ids:
 /// tables older builds ignore, MIN_READER stays 3. 18: relay_origin (which server a relayed
 /// message is for, and its end there, for the feed): a table older builds ignore, MIN_READER
-/// stays 3.
-pub const SCHEMA: i32 = 18;
+/// stays 3. 19: followups ("Remind me if no reply"), muted_conversation, blocked_sender and
+/// quiet_seen (mute and block): tables older builds ignore, MIN_READER stays 3. 20 (night/flow;
+/// 25 on its branch, renumbered at merge): autopilot_rule, autopilot_run and autopilot_seen (the
+/// person's rules, what they did, the arrivals looked at): tables older builds ignore,
+/// MIN_READER stays 3. 21 (night/files; 26 on its branch, renumbered at merge): files_by_entry, a
+/// partial index of the parts that are files (the attachment browser, files.rs): an index older
+/// builds ignore, the same tables (so 21's shape is 20's), MIN_READER stays 3. 22:
+/// autopilot_firing (which run each of autopilot_run's rows belongs to: one
+/// time a rule acted, over one conversation or many): a table older builds ignore, MIN_READER stays 3.
+/// 23 (night/unsub): sender_choice (Cleanup's keep and the screener's yes and no, per account and
+/// sender), screener (on since when, and the last arrival it looked at) and screened (the senders'
+/// conversations it holds out of the inbox): tables older builds ignore, MIN_READER stays 3.
+pub const SCHEMA: i32 = 23;
 pub const MIN_READER: i32 = 3;
 /// A profile's schema version and the oldest version that can read it (None: no record, so
 /// only its own version can), read without taking ownership or changing it. None when the
@@ -484,7 +507,15 @@ impl Store {
         store.init_identity_facts()?;
         store.init_profile_id()?;
         store.init_oauth()?;
+        store.init_unsubscribed()?;
+        store.init_senders()?;
+        store.init_screener()?;
         store.init_verdicts()?;
+        store.init_followups()?;
+        store.init_quiet()?;
+        store.init_autopilot()?;
+        store.init_files()?;
+        store.init_repairs()?;
         stamp(&store.db)?;
         Ok(store)
     }
@@ -599,13 +630,23 @@ impl Store {
             store.init_profile_id()?;
             store.init_oauth()?;
             store.init_unsubscribed()?;
+            store.init_senders()?;
+            store.init_screener()?;
             store.init_verdicts()?;
-            store.db.execute_batch("CREATE TABLE IF NOT EXISTS profile_repair(at_ms INTEGER PRIMARY KEY,report TEXT NOT NULL,seen INTEGER NOT NULL DEFAULT 0)")?;
+            store.init_followups()?;
+            store.init_quiet()?;
+            store.init_autopilot()?;
+            store.init_files()?;
+            store.init_repairs()?;
             if let Some(r) = repaired {
                 store.db.execute("INSERT OR REPLACE INTO profile_repair(at_ms,report) VALUES(?1,?2)", rusqlite::params![r.at_ms, serde_json::to_string(&r).map_err(|_| Error::Invalid("repair report"))?])?;
             }
         }
         Ok(store)
+    }
+    fn init_repairs(&self) -> Result<()> {
+        self.db.execute_batch("CREATE TABLE IF NOT EXISTS profile_repair(at_ms INTEGER PRIMARY KEY,report TEXT NOT NULL,seen INTEGER NOT NULL DEFAULT 0)")?;
+        Ok(())
     }
     /// The last repair of this profile's database not yet acknowledged (DismissRepair).
     pub fn last_repair(&self) -> Result<Option<salvage::Repair>> {

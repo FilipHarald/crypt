@@ -73,6 +73,13 @@ fn menu_with(s: &mut App, query: &str) {
     s.step(Event::CommandQuery(query.to_owned()));
 }
 
+/// The rule the rules scenes type.
+const RULE: &str = "when a promotion arrives, mark it read and mark it done";
+
+fn rule(s: &mut App, act: crate::mail::rules::Act) {
+    s.step(Event::Rule(act));
+}
+
 fn moves(s: &mut App, n: usize) {
     for _ in 0..n {
         s.step(Event::Move(1));
@@ -534,5 +541,266 @@ pub const SCENES: &[Scene] = &[
     ("settings-opencode-refused", |s| {
         preset(s, PresetId::Column);
         opencode(s, inbox_api::OpenCode { address: Some("http://100.101.4.2:4102".into()), problem: Some(inbox_api::OpenCodeProblem::Password), ..opencode_status() });
+    }),    // The attachment browser (mail/browse.rs): every file, one person's, one conversation's, a
+    // search's, and the right column's line for a person's files.
+    ("files-all", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::Files(crate::mail::browse::Act::All));
+    }),
+    ("files-person", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::Files(crate::mail::browse::Act::FromPerson { name: "Lumen Energy".into(), address: "statements@lumenenergy.example".into() }));
+    }),
+    ("files-conversation", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::FindWith("wedding ".into()));
+        s.step(Event::OpenCursor);
+        let key = s.mail.open_key().cloned();
+        if let Some(key) = key {
+            s.step(Event::Files(crate::mail::browse::Act::InConversation(key)));
+        }
+    }),
+    ("files-search", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::FindWith("invoice ".into()));
+        s.step(Event::Files(crate::mail::browse::Act::InSearch));
+    }),
+    ("files-moved", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::Files(crate::mail::browse::Act::All));
+        s.step(Event::Files(crate::mail::browse::Act::Move(1)));
+        s.step(Event::Files(crate::mail::browse::Act::Rows(1)));
+    }),
+    ("files-menu", |s| {
+        preset(s, PresetId::Column);
+        menu_with(s, "files");
+    }),
+    // Knowing the mail: Settings › OpenCode open over the inbox, for a script to press Connect
+    // (this Mac's OpenCode as XDG_STATE_HOME has it: a stand-in in tests) and then ask.
+    ("know-opencode", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettingsAt("opencode-row"));
+    }),
+    // Draft with OpenCode (write.rs): this Mac's OpenCode connected (a stand-in in proofs, named
+    // by XDG_STATE_HOME), Ana's "Saturday?" open; a script presses ⌘J.
+    ("write-reply", |s| {
+        preset(s, PresetId::Column);
+        s.write_scene("Saturday?", true);
+    }),
+    // The same before Settings › OpenCode is connected: ⌘J says so, with Connect….
+    ("write-reply-off", |s| {
+        preset(s, PresetId::Column);
+        s.write_scene("Saturday?", false);
+    }),
+    // Reply chips (mail/chips.rs): OpenCode connected as for write-reply, Marcus's "Lunch?" open;
+    // its short replies come under the reply box once OpenCode answers.
+    ("chips-reply", |s| {
+        preset(s, PresetId::Column);
+        s.write_scene("Lunch?", true);
+    }),
+    // Snippets (snippets.rs): three of them, Theo's message open (a script presses R, types ";de"
+    // and Tab), or Settings › Snippets with one open.
+    ("snippets-compose", |s| {
+        preset(s, PresetId::Column);
+        s.snippets_scene(true);
+    }),
+    ("snippets-settings", |s| {
+        preset(s, PresetId::Column);
+        s.snippets_scene(false);
+    }),
+    // Autopilot rules: the command menu reading a sentence as one, its sheet with what it
+    // matches, Settings › Rules with a rule kept and what it did, and with none.
+    ("rules-menu", |s| {
+        preset(s, PresetId::Column);
+        menu_with(s, RULE);
+    }),
+    ("rules-sheet", |s| {
+        preset(s, PresetId::Column);
+        rule(s, crate::mail::rules::Act::New(RULE.to_owned()));
+    }),
+    ("rules-edit", |s| {
+        use crate::mail::rules::Act;
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettings);
+        rule(s, Act::New(RULE.to_owned()));
+        rule(s, Act::Also(true));
+        rule(s, Act::Primary);
+        s.step(Event::OpenSettingsAt(crate::mail::rules::SECTION));
+    }),
+    // The sentence read by OpenCode's model: connected to a typed server (a stand-in at
+    // 127.0.0.1:4196 in proofs), the sheet open on words the plain reading leaves over.
+    ("rules-model", |s| {
+        preset(s, PresetId::Column);
+        s.scene_connect_opencode("http://127.0.0.1:4196", "standin");
+        rule(s, crate::mail::rules::Act::New("anything Stripe sends me about money should go under Finance and out of my inbox".to_owned()));
+    }),
+    ("rules-empty", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettingsAt(crate::mail::rules::SECTION));
+    }),
+    // The person's own splits (mail/splits.rs): ⌘K's New split row, one made and on screen, and
+    // two counting beside Important.
+    ("splits-menu", |s| {
+        preset(s, PresetId::Column);
+        menu_with(s, "from:forgeline.example");
+    }),
+    ("splits-tab", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::Split(crate::mail::splits::Act::New("from:forgeline.example".into())));
+    }),
+    ("splits-tabs", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::Split(crate::mail::splits::Act::New("from:forgeline.example".into())));
+        s.step(Event::Split(crate::mail::splits::Act::New("subject:receipt".into())));
+        s.step(Event::Back);
+    }),
+    // Smart cards, sign-in codes and the impostor guard (parts/glance.rs, parts/impostor.rs), on
+    // the demo's own mail for them (inbox-core data/cards.rs).
+    ("cards-list", |s| {
+        tab_with(s, "Lumen sign-in");
+    }),
+    ("cards-code", |s| open_subject(s, "Lumen sign-in")),
+    ("cards-package", |s| open_subject(s, "Arriving today")),
+    ("cards-receipt", |s| open_subject(s, "Your receipt from")),
+    ("cards-flight", |s| open_subject(s, "Your trip to New York")),
+    ("cards-booking", |s| open_subject(s, "Lantern Quartet")),
+    ("cards-invoice", |s| open_subject(s, "Invoice INV-2041")),
+    ("cards-impostor", |s| open_subject(s, "Quick favour")),
+    ("cards-lookalike", |s| open_subject(s, "password expires today")),
+    ("cards-tracker", |s| open_subject(s, "Fieldnotes Weekly")),
+    ("cards-settings", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettingsAt("codes-done"));
+        s.step(Event::DismissNotice);
+    }),
+    // The cursor on the sign-in code's row, Settings open at the choice to mark it done once copied.
+    ("cards-done-after-copy", |s| {
+        tab_with(s, "Lumen sign-in");
+        s.step(Event::OpenSettingsAt("codes-done"));
+        s.step(Event::DismissNotice);
+    }),
+    // Settings › Agents, before any agent has connected, and with two that have.
+    ("settings-agents", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        s.agents = crate::agents::Agents::sample(Vec::new());
+        s.step(Event::OpenSettingsAt("agents-heading"));
+        s.step(Event::DismissNotice);
+    }),
+    ("settings-agents-clients", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        let (tonight, yesterday) = (s.mail.clock().at(0, 21, 41), s.mail.clock().at(-1, 10, 12));
+        let client = |id: &str, name: &str, send: bool, manage: bool, seen: i64| crate::agents::Client { id: id.to_owned(), name: name.to_owned(), send, manage, first_ms: Some(seen - 86_400_000), seen_ms: Some(seen) };
+        s.agents = crate::agents::Agents::sample(vec![client("opencode", "OpenCode", true, false, tonight), client("claude-code", "Claude Code", false, false, yesterday)]);
+        s.step(Event::OpenSettingsAt("agents-heading"));
+        s.step(Event::DismissNotice);
+    }),
+    ("settings-agents-other", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        let (tonight, earlier) = (s.mail.clock().at(0, 21, 41), s.mail.clock().at(0, 18, 5));
+        let client = |id: &str, name: &str, send: bool, manage: bool, seen: i64| crate::agents::Client { id: id.to_owned(), name: name.to_owned(), send, manage, first_ms: Some(seen - 86_400_000), seen_ms: Some(seen) };
+        s.agents = crate::agents::Agents::sample(vec![client("opencode", "OpenCode", true, false, tonight), client("codex", "Codex", false, false, earlier)]);
+        s.step(Event::OpenSettingsAt("agents-heading"));
+        s.step(Event::DismissNotice);
+    }),
+    ("settings-agents-hooks", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        let clock = s.mail.clock();
+        let (tonight, failed) = (clock.at(0, 21, 41), clock.at(0, 21, 12));
+        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight) };
+        let rfc3339 = |ms: i64| jiff::Timestamp::from_millisecond(ms).map(|t| t.to_string()).ok();
+        let run = |state, at: Option<String>, result: Option<&str>| Some(crate::agents::Run { state, at, result: result.map(str::to_owned) });
+        let hook = |name: &str, last| crate::agents::Hook { name: name.to_owned(), off: false, last };
+        use crate::agents::RunState;
+        s.agents = crate::agents::Agents::sample(vec![opencode]);
+        s.agents.hooks = vec![
+            hook("Beta to my script", run(RunState::Done, rfc3339(tonight), None)),
+            hook("Invoices to my session", run(RunState::Waiting, None, Some("Waits for Settings › OpenCode: Connect."))),
+            hook("Everything to a command", run(RunState::Failed, rfc3339(failed), Some("It exited with 2."))),
+        ];
+        s.step(Event::OpenSettingsAt("agents-hooks-heading"));
+        s.step(Event::DismissNotice);
+    }),
+    // Actions the service declares (Settings › Agents' worker reads them): in the command menu,
+    // a row's right-click menu, and the notice an answer leaves.
+    ("actions-menu", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        s.agents.set_actions(crate::agents::Agents::sample_actions(false));
+        // "op" finds both in a short list: Send to OpenCode by its name, Copy as Markdown by "copy".
+        menu_with(s, "op");
+    }),
+    ("actions-row-menu", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        s.agents.set_actions(crate::agents::Agents::sample_actions(true));
+    }),
+    ("actions-notice", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        s.agents.set_actions(crate::agents::Agents::sample_actions(false));
+        s.agents_ran(crate::agents::Ran { ok: true, result: "Sent to the OpenCode session ses_x9.".to_owned(), copy: None }, None);
+    }),
+    // Under the pointer (a script moves it onto the second row): Send to OpenCode and an agent's
+    // own action beside Done and Remind me.
+    ("actions-hover", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        let tonight = s.mail.clock().at(0, 21, 41);
+        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight) };
+        s.agents = crate::agents::Agents::sample(vec![opencode]);
+        s.agents.set_actions(crate::agents::Agents::sample_hover_actions());
+    }),
+    // Settings › This Mac when another app opens email links, and once Inbox does.
+    ("settings-mail-links", |s| {
+        preset(s, PresetId::Column);
+        crate::native::sample_mail_links(s, inbox_mac::MailLinks::Other("Mail".into()));
+        s.step(Event::OpenSettings);
+    }),
+    ("settings-mail-links-inbox", |s| {
+        preset(s, PresetId::Column);
+        crate::native::sample_mail_links(s, inbox_mac::MailLinks::Inbox);
+        s.step(Event::OpenSettings);
+    }),
+    // The keyboard shortcuts sheet (?) over the list, and scrolled to its end.
+    ("zen-shortcuts", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::ToggleShortcuts);
+    }),
+    ("zen-shortcuts-scrolled", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::ToggleShortcuts);
+        crate::parts::shortcuts::open_at_end();
     }),
 ];
+
+/// The inbox's tab that lists a conversation whose subject has `words` (Important, then Other),
+/// with the cursor on it.
+fn tab_with(s: &mut App, words: &str) -> Option<Key> {
+    preset(s, PresetId::Column);
+    for _ in 0..3 {
+        let found = s.mail.list().held().iter().position(|r| matches!(r, Row::Thread(t) | Row::Member { row: t, .. } if t.facts.subject.contains(words)));
+        if let Some(at) = found {
+            let key = match &s.mail.list().held()[at] {
+                Row::Thread(t) | Row::Member { row: t, .. } => t.key.clone(),
+                _ => return None,
+            };
+            let item = Item::Thread(key.clone());
+            let index = s.mail.list().items().iter().position(|e| *e == item).unwrap_or(0);
+            moves(s, index);
+            return Some(key);
+        }
+        s.step(Event::StepTab(1));
+    }
+    None
+}
+
+/// Opens the first conversation whose subject has `words`.
+fn open_subject(s: &mut App, words: &str) {
+    if let Some(key) = tab_with(s, words) {
+        s.step(Event::Activate(Item::Thread(key)));
+    }
+}

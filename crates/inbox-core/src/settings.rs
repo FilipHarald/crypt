@@ -134,6 +134,19 @@ pub struct Settings {
     /// Senders (addresses, lowercased) whose pictures show without asking.
     #[serde(default)]
     pub trusted_senders: std::collections::BTreeSet<String>,
+    /// Saved replies, put in a message with ";" and their name, or from ⌘K (the app's snippets.rs).
+    #[serde(default)]
+    pub snippets: Vec<Snippet>,
+}
+
+/// A saved reply: its name, as typed after ";", and what it says ({first name} and {name} are
+/// the person written to).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Snippet {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub text: String,
 }
 
 /// A signature's text; the conventional "-- " line always goes above it. (A "dashes" field
@@ -183,6 +196,7 @@ impl Default for Settings {
             spellcheck: true,
             signatures: BTreeMap::new(),
             trusted_senders: std::collections::BTreeSet::new(),
+            snippets: Vec::new(),
         }
     }
 }

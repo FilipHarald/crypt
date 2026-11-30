@@ -13,6 +13,7 @@ pub mod registration;
 pub mod service;
 pub mod tunnel;
 pub mod web;
+pub mod agents;
 
 pub use inbox_api::wire::PROTOCOL;
 /// The fixed username.

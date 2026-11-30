@@ -36,6 +36,8 @@ pub(super) struct Meta {
     pub failed_sign_in: std::sync::Mutex<Option<FailedSignIn>>,
     /// Accounts whose backfill stopped for a metered or low-data path.
     pub paused: RwLock<std::collections::BTreeSet<String>>,
+    /// Accounts whose send check (run by itself, worker/sending.rs) didn't pass: why.
+    pub send_check: RwLock<BTreeMap<String, Fault>>,
 }
 fn path_from(code: u8) -> NetworkPath {
     match code {
@@ -118,9 +120,12 @@ pub(super) fn run(
         let is_directory = matches!(c, Command::Directory);
         let mut result = (|| {
             if let Command::View(q) | Command::StackPreview { view: q, .. } = &c {
-                let next = (q.epoch, q.preset, q.route.scope.clone());
+                let next = (q.epoch, q.preset, q.route.scope.clone(), q.route.tab);
                 if context.as_ref() != Some(&next) {
-                    if q.preset == PresetId::Editorial {
+                    // What was unread as the list was first read stays with its section while the
+                    // person is on it: Editorial's new mail, and the inbox's Feed (a split, so the
+                    // tab counts too: an issue read is in Other the next time the Feed is opened).
+                    if matches!(q.preset, PresetId::Editorial | PresetId::Splits) {
                         let (tx, ack) = tokio::sync::oneshot::channel();
                         internal
                             .blocking_send(worker::Push::Fresh {
@@ -233,35 +238,21 @@ pub(super) fn run(
                         Answer::DraftRows(st.draft_rows(account.as_deref(), limit.clamp(1, 500))?)
                     }
                     Command::Search(q) => Answer::Search(list::search(st, &q, LocalClock::now())?),
-                    Command::NewMail { after, limit } => {
-                        let (rows, last) = st.arrivals(after, limit.clamp(1, 500))?;
-                        let mut own: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                        let mut items = vec![];
-                        for v in rows {
-                            if !own.contains_key(&v.account) {
-                                own.insert(v.account.clone(), st.own_addresses(&v.account)?);
-                            }
-                            let mine = v.endpoint.as_deref().is_some_and(|e| own[&v.account].iter().any(|o| o.eq_ignore_ascii_case(e)));
-                            if mine {
-                                continue;
-                            }
-                            items.push(Arrival {
-                                seq: v.seq,
-                                from: inbox_store::text::best_name(&v.author, v.endpoint.as_deref()),
-                                address: v.endpoint,
-                                key: Key::new(v.account, v.conversation),
-                                message: v.entry,
-                                subject: v.subject,
-                                preview: inbox_store::text::preview(&v.preview, 200),
-                                arrived_ms: v.at_ms,
-                                date_ms: v.date_ms,
-                            });
-                        }
-                        Answer::Arrivals(ArrivalPage { items, last })
-                    }
                     Command::SearchMail { text, scope, limit, after } => {
                         Answer::SearchPage(list::search_page(st, &mut snaps, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
                     }
+                    Command::Know(k) => Answer::Know(crate::knowing::read(st, k)?),
+                    Command::Files { text, scope, conversation, after, limit } => {
+                        if text.len() > 1024 {
+                            return Err(Fault::Invalid);
+                        }
+                        let clock = LocalClock::now();
+                        let p = inbox_store::search::parse(&text, clock.now_ms, i64::from(clock.offset_s) * 1000);
+                        let within = conversation.as_ref().map(|k| (k.account.as_str(), k.id.as_str()));
+                        Answer::FilePage(st.files_page(&p, &scope, within, after.as_deref(), limit.clamp(1, 200), after.is_none())?)
+                    }
+                    // Cleanup's groups (inbox_store::senders).
+                    Command::SenderGroups => Answer::SenderGroups(st.sender_groups(SENDER_GROUPS)?),
                     _ => return Err(Fault::Invalid),
                 })
             })
@@ -397,7 +388,11 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                 }
             }
             let identity_facts = store.identity_facts(&info.id)?;
-            let can_send = store.send_enabled(&info.id)?;
+            // Sending works once the account can send at all: its send check runs by itself, and what
+            // is sent meanwhile waits for it (worker/sending.rs). A copy of a profile sends nothing.
+            let copy = crate::api::PROFILE_COPY.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+            let can_send = store.send_enabled(&info.id)? || !copy && store.transport_ready(&info.id)?;
+            let send_check_failed = meta.send_check.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied();
             // Round 13: no trouble reading, but the server won't take mail to send
             // (submissionDisabled, kept until a send goes): said as the account's trouble.
             let trouble = match meta.trouble.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied() {
@@ -457,6 +452,7 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                     server,
                 },
                 write_rights: writes,
+                send_check_failed,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -585,6 +581,57 @@ pub(super) fn reader_tail(store: &Store, revision: u64, meta: &Meta, key: Key, b
     page.earlier = earlier;
     Ok(page)
 }
+/// One message's header as the reader reads it (its preview cut, its names cleaned), the sender's
+/// name exactly as the message gave it, and the impostor guard's verdict on it.
+fn guarded(store: &Store, a: &str, mut header: Header, owners: &[String]) -> (Header, String, Option<Impostor>) {
+    header.preview = inbox_store::text::preview(&header.preview, 300);
+    let from_raw = header.from.name.clone();
+    let clean = |p: &mut inbox_store::projection::Person| {
+        if let Some(n) = inbox_store::text::clean_name(&p.name, p.address.as_deref()) {
+            p.name = n;
+        }
+    };
+    clean(&mut header.from);
+    header.to.iter_mut().for_each(clean);
+    header.cc.iter_mut().for_each(clean);
+    let impostor = crate::impostor::check(store, a, &header, &from_raw, owners);
+    (header, from_raw, impostor)
+}
+/// The impostor guard's verdict on a conversation's newest message, read as the reader reads it
+/// (its stored text, its cleaned names, its List-Unsubscribe); a store error goes back to the
+/// caller, and fails the list as any other read does.
+pub(crate) fn newest_impostor(store: &Store, a: &str, c: &str, owners: &[String]) -> inbox_store::Result<Option<Impostor>> {
+    let Some(m) = store.newest_message(a, c)? else { return Ok(None) };
+    // impostor::check reads these and no others: from (its address and its cleaned name), the
+    // List-Unsubscribe, the message's ID, and its text (or, with none stored, its preview); the
+    // sender's name exactly as the message gave it is from_raw. The rest is default for the type.
+    let header = Header {
+        automated: None,
+        images_allowed: false,
+        unsubscribe: m.unsubscribe,
+        problem: None,
+        arrived_at: None,
+        starred: false,
+        size_estimate: None,
+        unread: false,
+        parts: vec![],
+        mailboxes: vec![],
+        id: m.id,
+        date: 0,
+        from: m.from,
+        to: vec![],
+        cc: vec![],
+        preview: m.preview,
+        quoted: None,
+        invite: None,
+        attachments: vec![],
+        mime: None,
+        fetchable: false,
+        text: m.text,
+        clipped: false,
+    };
+    Ok(guarded(store, a, header, owners).2)
+}
 #[allow(clippy::too_many_arguments)]
 fn reader_page(
     store: &Store,
@@ -619,8 +666,6 @@ fn reader_page(
                     .cloned()
                     .unwrap_or(ContentState::NotLoaded)
             };
-            let mut header = header;
-            header.preview = inbox_store::text::preview(&header.preview, 300);
             let text = if header.text.is_some() {
                 TextState::Here
             } else if header.mime.is_none() {
@@ -638,15 +683,7 @@ fn reader_page(
                 target: f.target,
                 domain: f.domain,
             }).collect();
-            let from_raw = header.from.name.clone();
-            let clean = |p: &mut inbox_store::projection::Person| {
-                if let Some(n) = inbox_store::text::clean_name(&p.name, p.address.as_deref()) {
-                    p.name = n;
-                }
-            };
-            clean(&mut header.from);
-            header.to.iter_mut().for_each(clean);
-            header.cc.iter_mut().for_each(clean);
+            let (header, from_raw, impostor) = guarded(store, &key.account, header, &owners);
             ReaderMessage {
                 text,
                 from_me: !inbox_store::text::relayed(&from_raw)
@@ -661,6 +698,7 @@ fn reader_page(
                 text_cut,
                 markup,
                 authenticated_domain,
+                impostor,
             }
         })
         .collect();
@@ -685,4 +723,37 @@ fn reader_page(
         messages,
         next,
     })
+}
+
+/// How many of the inbox's senders Cleanup lists at most.
+const SENDER_GROUPS: usize = 200;
+
+/// What's new in the arrivals feed after `after`. The worker answers it, not this pool: between
+/// new mail's storing and the rules' and the screener's look at it nothing else is answered there,
+/// so no notification, hook or count ever has mail they take out of the inbox.
+pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<Answer> {
+    let (rows, last) = st.arrivals(after, limit.clamp(1, 500))?;
+    let mut own: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut items = vec![];
+    for v in rows {
+        if !own.contains_key(&v.account) {
+            own.insert(v.account.clone(), st.own_addresses(&v.account)?);
+        }
+        let mine = v.endpoint.as_deref().is_some_and(|e| own[&v.account].iter().any(|o| o.eq_ignore_ascii_case(e)));
+        if mine {
+            continue;
+        }
+        items.push(Arrival {
+            seq: v.seq,
+            from: inbox_store::text::best_name(&v.author, v.endpoint.as_deref()),
+            address: v.endpoint,
+            key: Key::new(v.account, v.conversation),
+            message: v.entry,
+            subject: v.subject,
+            preview: inbox_store::text::preview(&v.preview, 200),
+            arrived_ms: v.at_ms,
+            date_ms: v.date_ms,
+        });
+    }
+    Ok(Answer::Arrivals(ArrivalPage { items, last }))
 }

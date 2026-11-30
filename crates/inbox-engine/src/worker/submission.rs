@@ -48,6 +48,15 @@ impl Worker {
         d: &Draft,
         check: Option<(&str, bool)>,
     ) -> Result<Outgoing> {
+        self.freeze_held(d, check, 10_000)
+    }
+    /// As freeze_submission, held `hold_ms` (the check Inbox runs by itself: 0).
+    pub(super) fn freeze_held(
+        &mut self,
+        d: &Draft,
+        check: Option<(&str, bool)>,
+        hold_ms: i64,
+    ) -> Result<Outgoing> {
         // No sign-in here: the server that has one checks what it is given.
         let elsewhere = check.is_none() && self.sends_elsewhere(&d.account);
         if self.google_config(&d.account)?.is_some() {
@@ -64,11 +73,10 @@ impl Worker {
                 reason,
             )));
         }
-        if !elsewhere && check.is_none() && !self.store.send_enabled(&d.account)? && !(crate::api::sends_for_run(&d.account) && self.store.transport_ready(&d.account)?) {
-            return Err(Fault::Provider(s::ProviderFailure::local(
-                s::FailureKind::Permission,
-                "sendCheckRequired",
-            )));
+        // The account's send check hasn't passed yet (it runs by itself as soon as the account can
+        // send, sending.rs): the message is held as ever and waits for it; nothing goes before.
+        if !elsewhere && check.is_none() && !self.store.send_enabled(&d.account)? {
+            self.check_again(&d.account);
         }
         let sender = self.store.select_from(&d.account, d.from.as_deref(), &[])?;
         let (name, addr) = (sender.name, sender.address);
@@ -80,7 +88,7 @@ impl Worker {
         // marker (freeze_at adds none).
         let f = inbox_mail::freeze_at(d, &name, &addr, clock.now_ms, clock.offset_s, &files).ok_or(Fault::Invalid)?;
         self.check_raw(&d.account, f.raw.len())?;
-        let id = self.store.hold(d, f, &name, &addr, now(), check)?;
+        let id = self.store.hold(d, f, &name, &addr, now(), check, hold_ms)?;
         self.changed(vec![d.account.clone()], vec![], true, false, false, false)?;
         Ok(self.store.outgoing(id)?)
     }
@@ -126,7 +134,7 @@ impl Sendoff {
         self.settle(2)
     }
 }
-fn smtp(
+pub(super) fn smtp(
     c: &ImapAccount,
     settings: &SmtpSettings,
     dir: &Path,
@@ -163,7 +171,7 @@ fn smtp(
 }
 /// Whether `host` is the server `known` is: the same name, the same registrable domain
 /// (imap.example.com and smtp.example.com), or both this computer (a bridge).
-fn same_server(host: &str, known: &str) -> bool {
+pub(super) fn same_server(host: &str, known: &str) -> bool {
     let (a, b) = (host.trim_end_matches('.'), known.trim_end_matches('.'));
     a.eq_ignore_ascii_case(b)
         || source_imap::loopback(a) && source_imap::loopback(b)
@@ -171,7 +179,7 @@ fn same_server(host: &str, known: &str) -> bool {
 }
 /// Whether the account's kept sign-in may go to `host`: only to its own servers. A sending server
 /// already kept counts when it signs in with that same secret.
-fn own_server(c: &ImapAccount, kept: Option<&SmtpSettings>, host: &str) -> bool {
+pub(super) fn own_server(c: &ImapAccount, kept: Option<&SmtpSettings>, host: &str) -> bool {
     same_server(host, &c.host)
         || kept.is_some_and(|k| k.credential.is_none() && k.host.eq_ignore_ascii_case(host))
         || c.oauth.is_some() && host.eq_ignore_ascii_case(source_gmail::microsoft::SMTP_HOST)
@@ -348,10 +356,14 @@ impl Worker {
                         return Err(Fault::Invalid);
                     }
                 } else if !self.store.send_enabled(&a)? && !(crate::api::sends_for_run(&a) && self.store.transport_ready(&a)?) {
-                    return Err(Fault::ReadOnly);
+                    // Its account's check hasn't passed: it waits (sending.rs), never goes before.
+                    return Err(if self.store.transport_ready(&a)? { Fault::Full } else { Fault::ReadOnly });
                 }
                 Ok(())
             })();
+            if validate == Err(Fault::Full) {
+                self.check_again(&a);
+            }
             if let Err(f) = validate {
                 if matches!(
                     f,
@@ -729,14 +741,17 @@ async fn deliver(
 /// Begins with inbox_store::submission::SEND_CHECK_TAG: the cleanup's marker.
 const CHECK_SUBJECT: &str = "[Inbox test] Account-to-account delivery";
 const CHECK_BODY: &str =
-    "This is a test message sent by Inbox to verify delivery between your configured accounts.";
-const REPLY_BODY: &str = "This is the Inbox test reply confirming the conversation.";
+    "This is a test message sent by Crypt to verify delivery between your configured accounts.";
+const REPLY_BODY: &str = "This is the Crypt test reply confirming the conversation.";
 impl Worker {
+    /// `auto`: the check Inbox runs by itself (sending.rs): held for no time, and run whatever
+    /// else waits for the account (the person's own messages wait for it).
     pub(super) fn begin_send_check(
         &mut self,
         from: &str,
         to: &str,
         reply: bool,
+        auto: bool,
     ) -> Result<Outgoing> {
         let a = self.account_id(from)?;
         let b = self.account_id(to)?;
@@ -746,7 +761,7 @@ impl Worker {
             return Err(Fault::Invalid);
         }
         for acct in [&a, &b] {
-            if self.store.sends_pending(acct)? || self.store.mail_pending(acct)? {
+            if !auto && (self.store.sends_pending(acct)? || self.store.mail_pending(acct)?) {
                 return Err(Fault::Provider(s::ProviderFailure::local(
                     s::FailureKind::InvalidRequest,
                     "pendingMailActions",
@@ -827,7 +842,7 @@ impl Worker {
         } else {
             draft.fields.body = CHECK_BODY.into();
         }
-        self.freeze_submission(&draft, Some((recipient, reply)))
+        self.freeze_held(&draft, Some((recipient, reply)), if auto { 0 } else { 10_000 })
     }
     pub(super) fn confirm_send_check(&mut self, id: u64, op: i64) -> Result<()> {
         let p = self.store.payload(op)?;
@@ -909,7 +924,7 @@ impl Worker {
         let p = self.store.payload(op)?;
         if appended {
             self.store.set_smtp_append(a, true)?;
-            crate::log::note("send check", "the server keeps no Sent copy of what it sends: Inbox files one from now on");
+            crate::log::note("send check", "the server keeps no Sent copy of what it sends: Crypt files one from now on");
         }
         let receiver = self.store.identity(b)?.1;
         if std::env::var_os("INBOX_LOG").is_some() {

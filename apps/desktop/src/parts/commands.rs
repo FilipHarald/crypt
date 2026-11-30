@@ -186,6 +186,12 @@ pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut
                     .child(text(c.group.name()).font(ty::HEADING).color(i.faint)),
             );
             group = Some(c.group);
+            // A question's answer, over the conversations it comes from.
+            if c.group == inbox_core::Group::Answer
+                && let Some(answer) = crate::parts::answer::block(k, mail)
+            {
+                list = list.child(answer);
+            }
         }
         list = list.child(command_row::<S>(k, mail, n, &keys[n], c, n == active));
     }
@@ -194,7 +200,7 @@ pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut
         // "Go to date …" before a month and year is typed: what it takes.
         // Words after it that aren't a month and year: said so (6W3), not "no match".
         let date_hint = q.to_lowercase().strip_prefix(&crate::mail::commands::DATE_VERB.trim().to_lowercase()).map(|rest| {
-            if rest.trim().is_empty() { "Type a month and year, like March 2019".to_owned() } else { "That isn't a date Inbox understands.".to_owned() }
+            if rest.trim().is_empty() { "Type a month and year, like March 2019".to_owned() } else { "That isn't a date Crypt understands.".to_owned() }
         });
         // "Label as …" or "Move to …" with conversations picked in several accounts: why none
         // is offered (7W1).
@@ -239,7 +245,9 @@ pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut
             })
         });
         // Remind me: the words aren't a time.
+        let why = why.or_else(|| q.strip_prefix(crate::mail::commands::FOLLOW_VERB.trim_end()).map(str::trim).filter(|t| !t.is_empty()).map(crate::words::not_a_time));
         let why = why.or_else(|| q.strip_prefix(crate::mail::commands::REMIND_VERB.trim_end()).map(str::trim).filter(|t| !t.is_empty()).map(crate::words::not_a_time));
+        let why = why.or_else(|| q.strip_prefix(crate::mail::commands::LATER_VERB.trim_end()).map(str::trim).filter(|t| !t.is_empty()).map(crate::words::not_a_time));
         // Label as, Move to: there's none by that name.
         let why = why.or_else(|| {
             let named = |verb: &str| q.get(..verb.len()).filter(|v| v.eq_ignore_ascii_case(verb)).map(|_| q[verb.len()..].trim().to_owned()).filter(|n| !n.is_empty());

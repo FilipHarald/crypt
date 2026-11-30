@@ -1,12 +1,16 @@
 name: CI
 on:
-  # Release calls this exact suite on these two branches, once per candidate.
+  # Release calls this exact suite for each dev-branch release candidate.
   push:
-    branches-ignore: [dev, production]
+    branches-ignore: [dev]
     tags: ['**']
   pull_request:
   workflow_call:
     inputs:
+      release-channel:
+        description: Keep a dev push from cancelling a check or stable cut's CI
+        type: string
+        default: ''
       skip-cache:
         description: Run release checks without restoring shared caches
         type: boolean
@@ -14,7 +18,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.release-channel }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: "0"
@@ -52,13 +56,17 @@ jobs:
         run: |
           export CARGO_TARGET_DIR="$PWD/target"
           previous="$RUNNER_TEMP/previous"
+          # The previous revision builds into a target directory of its own. Cargo names a
+          # workspace crate's output by its path inside the workspace, so in one shared directory
+          # the old revision's crates pass for this one's and the new build links against them.
+          previous_target="$RUNNER_TEMP/previous-target"
           git worktree add --detach "$previous" "$(git rev-parse --verify HEAD^ || git rev-parse HEAD)"
           profile="$RUNNER_TEMP/migration-fixture"
-          cargo run --locked --manifest-path "$previous/Cargo.toml" -p inboxctl \
+          CARGO_TARGET_DIR="$previous_target" cargo run --locked --manifest-path "$previous/Cargo.toml" -p inboxctl \
             --config 'profile.dev.package."*".opt-level=0' -- --profile "$profile" --fixture directory
           # Opening a previously used fixture creates lazy tables that a just-created profile
           # lacks. Do that with the old binary, before asking the new one to migrate its copy.
-          "$CARGO_TARGET_DIR/debug/inboxctl" --profile "$profile" --fixture directory
+          "$previous_target/debug/inboxctl" --profile "$profile" --fixture directory
           cargo build --locked -p inboxctl --config 'profile.dev.package."*".opt-level=0'
           PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" bash scripts/check-migration.sh "$profile" "$CARGO_TARGET_DIR/debug/inboxctl"
       - name: Two-server suite (also run its ignored scenarios when merged)

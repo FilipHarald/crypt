@@ -7,8 +7,10 @@
 pub mod print;
 mod keys;
 mod quicklook;
+mod status;
 pub use keys::{Chord, ChordKey, beep, on_key_equivalent, repost_key};
 pub use quicklook::{QuickLook, quick_look, quick_look_safe, quick_look_close, quick_look_key_for_test, quick_look_report, quick_look_shown};
+pub use status::{StatusKey, StatusLine, status_hide, status_on_pick, status_pick_for_test, status_report, status_show};
 
 /// Shows the standard About panel with the app's name and `version` ("Version <version>"), and
 /// `build` in parentheses after it (none when empty).
@@ -116,6 +118,26 @@ fn signed_app(requirement: &str) -> bool {
 pub fn release_signed() -> bool { signed_app(APP_REQUIREMENT) }
 
 pub fn distribution_signed() -> bool { signed_app(DISTRIBUTION_REQUIREMENT) }
+
+/// The unsigned release's signature: what [`adhoc_release`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdHoc {
+    /// The code directory hash, in lowercase hex (what `codesign -dvvv` prints as CDHash).
+    pub cdhash: String,
+    /// The bundle's folder (`…/Crypt.app`).
+    pub bundle: std::path::PathBuf,
+}
+
+/// The unsigned release: a release build running as the main executable of the bundle
+/// `ly.anoma.inbox`, signed ad hoc (no certificate, so no team and no Developer ID) under the
+/// identifier `ly.anoma.inbox`, its signature valid. None off macOS, in a debug build, outside the
+/// bundle and for every other signature, the Developer ID one included.
+pub fn adhoc_release() -> Option<AdHoc> {
+    #[cfg(target_os = "macos")]
+    return if !cfg!(debug_assertions) && mac::in_app_bundle() { mac::adhoc() } else { None };
+    #[cfg(not(target_os = "macos"))]
+    None
+}
 
 /// A string from the main bundle's Info.plist (`InboxGitCommit`), or None outside a bundle.
 pub fn info(key: &str) -> Option<String> {
@@ -276,6 +298,36 @@ pub fn set_login_item(on: bool) -> Result<LoginItem, String> {
         let _ = on;
         Err("not available on this system".to_owned())
     }
+}
+
+/// Which app opens email links (mailto:), as the system says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailLinks {
+    /// Not known: off a Mac, not a bundled app, or the system didn't say.
+    Unknown,
+    /// This app.
+    Inbox,
+    /// Another app, by the name the Finder shows for it ("Mail", "Outlook").
+    Other(String),
+}
+
+/// Which app opens email links now. Any thread.
+pub fn mail_links() -> MailLinks {
+    #[cfg(target_os = "macos")]
+    return mac::mail_links();
+    #[cfg(not(target_os = "macos"))]
+    MailLinks::Unknown
+}
+
+/// Asks the system to open email links with this app. macOS asks the person to confirm; `done`
+/// gets what is true afterwards (Inbox when they agreed, the other app when they didn't), on a
+/// thread of the system's. Does nothing but call `done(MailLinks::Unknown)` off a Mac or outside
+/// a bundled app.
+pub fn use_for_mail_links(done: impl Fn(MailLinks) + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    mac::use_for_mail_links(done);
+    #[cfg(not(target_os = "macos"))]
+    done(MailLinks::Unknown);
 }
 
 /// Opens System Settings at this app's notification settings, where the person allows them.
@@ -898,6 +950,11 @@ mod mac {
         fn SecCodeCopySelf(flags: u32, code: *mut *mut std::ffi::c_void) -> i32;
         fn SecRequirementCreateWithString(text: *const std::ffi::c_void, flags: u32, requirement: *mut *mut std::ffi::c_void) -> i32;
         fn SecCodeCheckValidity(code: *mut std::ffi::c_void, flags: u32, requirement: *mut std::ffi::c_void) -> i32;
+        fn SecCodeCopySigningInformation(code: *mut std::ffi::c_void, flags: u32, information: *mut *const std::ffi::c_void) -> i32;
+        static kSecCodeInfoFlags: *const std::ffi::c_void;
+        static kSecCodeInfoIdentifier: *const std::ffi::c_void;
+        static kSecCodeInfoTeamIdentifier: *const std::ffi::c_void;
+        static kSecCodeInfoUnique: *const std::ffi::c_void;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -944,6 +1001,53 @@ mod mac {
             }
             CFRelease(requirement);
             ok
+        }
+    }
+
+    /// The process's own signature when it is valid, ad hoc, has no team and is identified
+    /// ly.anoma.inbox: its code directory hash and the main bundle's folder.
+    pub(super) fn adhoc() -> Option<super::AdHoc> {
+        // SAFETY: the Security framework's documented calls. The code and its information
+        // dictionary are released before returning; the dictionary is toll-free bridged to
+        // NSDictionary and its values to NSNumber, NSString and NSData, each read and copied while
+        // the dictionary lives. kSecCSSigningInformation is 1 << 1 (the flags and the team come
+        // with it; the identifier and the hash always do); kSecCodeSignatureAdhoc is 0x0002.
+        unsafe {
+            let mut code = std::ptr::null_mut();
+            if SecCodeCopySelf(0, &mut code) != 0 || code.is_null() {
+                return None;
+            }
+            let mut info: *const std::ffi::c_void = std::ptr::null();
+            let read = SecCodeCheckValidity(code, 0, std::ptr::null_mut()) == 0 && SecCodeCopySigningInformation(code, 1 << 1, &mut info) == 0 && !info.is_null();
+            CFRelease(code);
+            if !read {
+                return None;
+            }
+            let info = info as Id;
+            let flags: Id = msg_send![info, objectForKey: kSecCodeInfoFlags as Id];
+            let adhoc = !flags.is_null() && {
+                let f: u32 = msg_send![flags, unsignedIntValue];
+                f & 0x0002 != 0
+            };
+            let team: Id = msg_send![info, objectForKey: kSecCodeInfoTeamIdentifier as Id];
+            let id: Id = msg_send![info, objectForKey: kSecCodeInfoIdentifier as Id];
+            let identified = text(id) == "ly.anoma.inbox";
+            let unique: Id = msg_send![info, objectForKey: kSecCodeInfoUnique as Id];
+            let mut cdhash = String::new();
+            if !unique.is_null() {
+                let len: usize = msg_send![unique, length];
+                let bytes: *const std::ffi::c_void = msg_send![unique, bytes];
+                if !bytes.is_null() {
+                    for b in std::slice::from_raw_parts(bytes.cast::<u8>(), len) {
+                        cdhash.push_str(&format!("{b:02x}"));
+                    }
+                }
+            }
+            CFRelease(info.cast_const().cast());
+            let bundle: Id = msg_send![class!(NSBundle), mainBundle];
+            let path: Id = msg_send![bundle, bundlePath];
+            let path = text(path);
+            (adhoc && team.is_null() && identified && !cdhash.is_empty() && !path.is_empty()).then(|| super::AdHoc { cdhash, bundle: path.into() })
         }
     }
 
@@ -1028,6 +1132,97 @@ mod mac {
             }
         }
         Ok(read_login_item())
+    }
+
+    /// An NSString path with symlinks resolved and `..`, `.` and duplicate slashes folded, so
+    /// two paths to the same app compare equal.
+    unsafe fn canonical(path: Id) -> Option<String> {
+        if path.is_null() {
+            return None;
+        }
+        // SAFETY: a live NSString path; the resolved copy is autoreleased and read within the
+        // caller's pool.
+        unsafe {
+            let resolved: Id = msg_send![path, stringByResolvingSymlinksInPath];
+            string(resolved)
+        }
+    }
+
+    pub(super) fn mail_links() -> super::MailLinks {
+        if !bundled() {
+            return super::MailLinks::Unknown;
+        }
+        objc2::rc::autoreleasepool(|_| read_mail_links())
+    }
+
+    fn read_mail_links() -> super::MailLinks {
+        let address = ns("mailto:someone@example.com");
+        if address.is_null() {
+            return super::MailLinks::Unknown;
+        }
+        // SAFETY: an NSURL for the link, the workspace's answer for the app that opens it (an NSURL
+        // or nil), and that app's path, its name and the main bundle's path, all read and copied
+        // inside the caller's pool.
+        unsafe {
+            let link: Id = msg_send![class!(NSURL), URLWithString: address];
+            if link.is_null() {
+                return super::MailLinks::Unknown;
+            }
+            let workspace: Id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let app: Id = msg_send![workspace, URLForApplicationToOpenURL: link];
+            if app.is_null() {
+                return super::MailLinks::Unknown;
+            }
+            let path: Id = msg_send![app, path];
+            if path.is_null() {
+                return super::MailLinks::Unknown;
+            }
+            let bundle: Id = msg_send![class!(NSBundle), mainBundle];
+            let ours: Id = msg_send![bundle, bundlePath];
+            if let (Some(path), Some(ours)) = (canonical(path), canonical(ours))
+                && path == ours
+            {
+                return super::MailLinks::Inbox;
+            }
+            let manager: Id = msg_send![class!(NSFileManager), defaultManager];
+            let Some(name) = string(msg_send![manager, displayNameAtPath: path]) else { return super::MailLinks::Unknown };
+            let name = name.strip_suffix(".app").unwrap_or(&name);
+            if name.is_empty() {
+                return super::MailLinks::Unknown;
+            }
+            super::MailLinks::Other(name.to_owned())
+        }
+    }
+
+    pub(super) fn use_for_mail_links(done: impl Fn(super::MailLinks) + Send + Sync + 'static) {
+        objc2::rc::autoreleasepool(|_| write_mail_links(done))
+    }
+
+    fn write_mail_links(done: impl Fn(super::MailLinks) + Send + Sync + 'static) {
+        if !bundled() {
+            done(super::MailLinks::Unknown);
+            return;
+        }
+        let scheme = ns("mailto");
+        // SAFETY: the main bundle's URL and NSWorkspace's shared instance, both live; the selector
+        // is the macOS 12 call that sets the app for a scheme.
+        let (workspace, app, modern) = unsafe {
+            let bundle: Id = msg_send![class!(NSBundle), mainBundle];
+            let app: Id = msg_send![bundle, bundleURL];
+            let workspace: Id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let modern: bool = msg_send![workspace, respondsToSelector: sel!(setDefaultApplicationAtURL:toOpenURLsWithScheme:completionHandler:)];
+            (workspace, app, modern)
+        };
+        if !modern || app.is_null() || scheme.is_null() {
+            done(mail_links());
+            return;
+        }
+        let block = block2::RcBlock::new(move |_error: Id| done(mail_links()));
+        // SAFETY: the workspace copies the block and calls it once, on a queue of its own, with the
+        // NSError (or nil); the body reads the system again from there.
+        unsafe {
+            let _: () = msg_send![workspace, setDefaultApplicationAtURL: app, toOpenURLsWithScheme: scheme, completionHandler: &*block];
+        }
     }
 
     pub(super) fn open_notification_settings() {

@@ -23,7 +23,7 @@ impl Worker {
         let accounts: Vec<String> = cat.accounts.iter().map(|a| a.id.clone()).filter(|a| own.as_ref().is_none_or(|o| o == a)).collect();
         let why = if p.order.iter().any(|o| o.2) {
             Some("orNotOnServer")
-        } else if p.filters.attachment.is_some() || !p.filters.mailbox.is_empty() {
+        } else if p.filters.attachment.is_some() || !p.filters.mailbox.is_empty() || p.filters.waiting.is_some() {
             Some("filterNotOnServer")
         } else {
             None

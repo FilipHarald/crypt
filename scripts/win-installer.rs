@@ -4,12 +4,19 @@
 //! HKCU. It never touches the person's mail in %APPDATA%\ly.anoma.inbox or logs in
 //! %LOCALAPPDATA%\ly.anoma.inbox.
 //!
-//!   setup.exe [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu]
+//!   setup.exe [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu] [--no-start]
 //!   setup.exe --uninstall [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu]
 //!   setup.exe --help
 //!
 //! --reg-root Software\Inbox-test puts every key under HKCU\Software\Inbox-test, so a test never
 //! touches the real ones.
+//!
+//! It also runs Inbox's background service (`inbox.exe --serve`, no window) from now on: started
+//! now and at every sign-in (the Run key's "Inbox service" value). Running it again upgrades: the
+//! service is stopped as the app stops it (`inboxctl service stop` for the default profile,
+//! %APPDATA%\ly.anoma.inbox\profile), the files replaced, the service started again. --no-start
+//! registers it without starting it (a check that must not open a profile). The app window is the
+//! person's to quit: while it is open, nothing is changed.
 
 use std::{
     env, fs, io,
@@ -21,7 +28,18 @@ const APP_ID: &str = env!("INBOX_APP_ID");
 const VERSION: &str = env!("INBOX_VERSION");
 const PAYLOAD: &[u8] = include_bytes!(env!("INBOX_PAYLOAD_ZIP"));
 const NAME: &str = "Inbox";
-const USAGE: &str = "usage: setup.exe [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu]
+/// The name a person sees; `NAME` is the install folder's and the registry values'.
+const TITLE: &str = "Crypt";
+/// The Run key's value that starts the background service at sign-in (the app's own "open at
+/// login" is the value `Inbox`).
+const SERVICE: &str = "Inbox service";
+/// What a person is told when the app holds the files an install or uninstall must change.
+const QUIT: &str = "Quit Crypt, then run this again.";
+/// The same, when no app was seen open: the background service didn't stop.
+const STILL_RUNNING: &str = "Crypt's background service didn't stop, so nothing was changed. Restart this computer, then run this again.";
+/// Windows' error for a file another process holds open: a running program, for writing.
+const SHARING_VIOLATION: i32 = 32;
+const USAGE: &str = "usage: setup.exe [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu] [--no-start]
        setup.exe --uninstall [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu]
        setup.exe --help";
 
@@ -32,20 +50,55 @@ struct Options {
     install_dir: Option<PathBuf>,
     reg_root: String,
     start_menu: bool,
+    start: bool,
 }
 
 fn main() -> ExitCode {
-    let options = match parse() {
-        Ok(Some(options)) => options,
+    let code = match parse() {
+        Ok(Some(options)) => match run(&options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => failed(&error),
+        },
         Ok(None) => {
             println!("{USAGE}");
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        Err(error) => return failed(&error),
-    };
-    match run(&options) {
-        Ok(()) => ExitCode::SUCCESS,
         Err(error) => failed(&error),
+    };
+    hold_own_console();
+    code
+}
+
+/// Double-clicked in Explorer (or run from Settings › Apps), setup gets a console of its own that
+/// closes the moment it exits, before its lines can be read: then it waits for Enter. Only a person
+/// can press it, so it waits only where one can see the question and answer it: the console is
+/// setup's alone and its window is visible, and setup reads from it and writes to it. A run from a
+/// terminal shares that terminal's console; a script's hidden start (Start-Process -WindowStyle
+/// Hidden) owns one no one sees, and a piped run reads or writes elsewhere.
+fn hold_own_console() {
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal as _;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindowVisible(window: *mut std::ffi::c_void) -> i32;
+        }
+        let mut list = [0u32; 2];
+        // SAFETY: `list` has room for two process ids and the call writes at most that many; it
+        // returns how many processes share this console (0 with none).
+        let sharing = unsafe { GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) };
+        // SAFETY: GetConsoleWindow takes nothing and returns this console's window or null, and
+        // IsWindowVisible answers 0 for null or for a window that is gone.
+        let seen = unsafe { IsWindowVisible(GetConsoleWindow()) } != 0;
+        if sharing == 1 && seen && io::stdin().is_terminal() && io::stdout().is_terminal() {
+            println!("Press Enter to close.");
+            let _ = io::stdin().read_line(&mut String::new());
+        }
     }
 }
 
@@ -55,13 +108,14 @@ fn failed(error: &str) -> ExitCode {
 }
 
 fn parse() -> Result<Option<Options>> {
-    let mut options = Options { uninstall: false, install_dir: None, reg_root: "Software".to_owned(), start_menu: true };
+    let mut options = Options { uninstall: false, install_dir: None, reg_root: "Software".to_owned(), start_menu: true, start: true };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => return Ok(None),
             "--uninstall" => options.uninstall = true,
             "--no-start-menu" => options.start_menu = false,
+            "--no-start" => options.start = false,
             "--install-dir" => {
                 let value = args.next().ok_or_else(|| usage("--install-dir needs a folder"))?;
                 options.install_dir = Some(PathBuf::from(value));
@@ -90,6 +144,7 @@ fn run(options: &Options) -> Result<()> {
 
 fn install(options: &Options) -> Result<()> {
     let dir = install_dir(options)?;
+    make_way(&dir)?;
     let zip = env::temp_dir().join(format!("inbox-setup-{}.zip", std::process::id()));
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     fs::write(&zip, PAYLOAD).map_err(|e| format!("cannot write {}: {e}", zip.display()))?;
@@ -104,7 +159,14 @@ fn install(options: &Options) -> Result<()> {
     if options.start_menu {
         create_shortcut(&dir)?;
     }
-    println!("Inbox {VERSION} is installed in {}.", dir.display());
+    println!("Crypt {VERSION} is installed in {}.", dir.display());
+    if !options.start {
+        println!("Its background service starts each time you sign in (not now: --no-start).");
+    } else if start_service(&dir)? {
+        println!("Its background service is running now and starts each time you sign in.");
+    } else {
+        println!("Its background service was started but hasn't answered yet; it also starts each time you sign in.");
+    }
     println!("No administrator was needed.");
     Ok(())
 }
@@ -115,6 +177,7 @@ fn uninstall(options: &Options) -> Result<()> {
         Some(dir) => dir.clone(),
         None => setup.parent().ok_or_else(|| format!("{} has no folder", setup.display()))?.to_path_buf(),
     };
+    make_way(&dir)?;
     remove_registry(&options.reg_root);
     if options.start_menu {
         remove_file(&start_menu_shortcut()?)?;
@@ -124,10 +187,12 @@ fn uninstall(options: &Options) -> Result<()> {
     }
     if setup.parent().is_some_and(|parent| same_dir(parent, &dir)) {
         schedule_removal(&setup, &dir)?;
+        println!("Crypt is uninstalled: its background service is stopped and no longer starts at sign-in.");
         println!("The uninstaller will remove itself and {} when it exits.", dir.display());
     } else {
         remove_file(&dir.join("uninstall.exe"))?;
         let _ = fs::remove_dir(&dir);
+        println!("Crypt is uninstalled: its background service is stopped and no longer starts at sign-in.");
     }
     println!("Your mail in {} was left untouched.", data_dir("APPDATA"));
     println!("Your logs in {} were left untouched.", data_dir("LOCALAPPDATA"));
@@ -155,9 +220,111 @@ fn roaming_app_data() -> Result<PathBuf> {
         .ok_or_else(|| "APPDATA is not set".to_owned())
 }
 
+/// The profile the background service opens: %APPDATA%\ly.anoma.inbox\profile.
+fn default_profile() -> Result<PathBuf> {
+    Ok(roaming_app_data()?.join(APP_ID).join("profile"))
+}
+
+/// Before the files in `dir` are replaced or removed. The app must not be open from it: it is the
+/// person's to quit, and it would start the service again. The background service running from it
+/// is stopped the way the app stops it. Nothing has been changed when this fails.
+fn make_way(dir: &Path) -> Result<()> {
+    let exe = dir.join("inbox.exe");
+    if !exe.exists() {
+        return Ok(());
+    }
+    if app_running(&exe) {
+        return Err(QUIT.to_owned());
+    }
+    stop_service(dir);
+    // Its port closes a moment before its process (and the program file) is let go.
+    for _ in 0..100 {
+        if !in_use(&exe) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if in_use(&exe) {
+        return Err(if app_running(&exe) { QUIT } else { STILL_RUNNING }.to_owned());
+    }
+    if in_use(&dir.join("inboxctl.exe")) {
+        return Err("Close what is using inboxctl.exe (an agent's Crypt tools), then run this again.".to_owned());
+    }
+    Ok(())
+}
+
+/// Whether the app (`exe` run without --serve) is open, as Windows lists its processes. False when
+/// that can't be told: the in-use check after the service stops still catches it.
+fn app_running(exe: &Path) -> bool {
+    let script = format!(
+        "$p = [IO.Path]::GetFullPath({}); @(Get-CimInstance Win32_Process -Filter 'Name=''inbox.exe''' | Where-Object {{ $_.ExecutablePath -eq $p -and $_.CommandLine -notmatch '--serve' }}).Count",
+        ps_path(exe),
+    );
+    let output = quiet("powershell.exe").args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).output();
+    output.is_ok_and(|output| {
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().is_ok_and(|count| count > 0)
+    })
+}
+
+/// Stops the background service the way the app does: `inboxctl service stop` for the default
+/// profile, which waits until it has let the profile go. One that isn't running is already stopped.
+fn stop_service(dir: &Path) {
+    let ctl = dir.join("inboxctl.exe");
+    let Ok(profile) = default_profile() else { return };
+    if !ctl.exists() || !profile.exists() {
+        return;
+    }
+    let _ = quiet(&ctl)
+        .arg("--profile")
+        .arg(&profile)
+        .args(["service", "stop"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Whether a program file is held by a running process (Windows won't open one for writing).
+fn in_use(path: &Path) -> bool {
+    fs::OpenOptions::new().write(true).open(path).is_err_and(|error| error.raw_os_error() == Some(SHARING_VIOLATION))
+}
+
+/// Starts the background service now, as the Run key does at sign-in: `inbox.exe --serve`, hidden
+/// (a GUI program, given no console) in a folder that is no one's install or profile. It goes
+/// through Start-Process (ShellExecute, as the app reopens itself), which hands it none of this
+/// setup's handles: a child started here would inherit every inheritable one, the pipe a caller
+/// reads this setup's output from among them, and that caller would wait until the service ends.
+/// True once it answers (`inboxctl service status`), within 20 seconds.
+fn start_service(dir: &Path) -> Result<bool> {
+    let exe = dir.join("inbox.exe");
+    let script = format!(
+        "Start-Process -FilePath {} -ArgumentList '--serve' -WorkingDirectory {} -WindowStyle Hidden",
+        ps_path(&exe),
+        ps_path(&env::temp_dir()),
+    );
+    let output = quiet("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run powershell.exe: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("cannot start {}: {}", exe.display(), message(&output)));
+    }
+    let ctl = dir.join("inboxctl.exe");
+    let profile = default_profile()?;
+    for _ in 0..80 {
+        let status = quiet(&ctl).arg("--profile").arg(&profile).args(["service", "status"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+        if status.is_ok_and(|status| status.status.success() && status.stdout.starts_with(b"running")) {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(false)
+}
+
 /// A child command that makes no console window of its own: a flash from reg.exe or tar.exe
 /// would look like a fault.
-fn quiet(program: &str) -> Command {
+fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -238,10 +405,10 @@ fn write_registry(dir: &Path, root: &str) -> Result<()> {
     let open = format!("\"{exe}\" \"%1\"");
 
     let app = key(root, &format!("Classes\\AppUserModelId\\{APP_ID}"));
-    reg_add(&app, Some("DisplayName"), NAME)?;
+    reg_add(&app, Some("DisplayName"), TITLE)?;
     reg_add(&app, Some("IconUri"), &icon)?;
 
-    for (path, title) in [("Classes\\inbox", "URL:Inbox"), ("Classes\\Inbox.Mailto", "Inbox Email Link")] {
+    for (path, title) in [("Classes\\inbox", "URL:Crypt"), ("Classes\\Inbox.Mailto", "Crypt Email Link")] {
         let key = key(root, path);
         reg_add(&key, None, title)?;
         reg_add(&key, Some("URL Protocol"), "")?;
@@ -250,15 +417,18 @@ fn write_registry(dir: &Path, root: &str) -> Result<()> {
     }
 
     let capabilities = key(root, "Inbox\\Capabilities");
-    reg_add(&capabilities, Some("ApplicationName"), NAME)?;
-    reg_add(&capabilities, Some("ApplicationDescription"), "Inbox desktop email client")?;
+    reg_add(&capabilities, Some("ApplicationName"), TITLE)?;
+    reg_add(&capabilities, Some("ApplicationDescription"), "Crypt desktop email client")?;
     reg_add(&format!("{capabilities}\\URLAssociations"), Some("mailto"), "Inbox.Mailto")?;
 
     let registered = key(root, "RegisteredApplications");
     reg_add(&registered, Some(NAME), &format!("{root}\\Inbox\\Capabilities"))?;
 
+    let run = key(root, "Microsoft\\Windows\\CurrentVersion\\Run");
+    reg_add(&run, Some(SERVICE), &format!("\"{exe}\" --serve"))?;
+
     let uninstall = key(root, &format!("Microsoft\\Windows\\CurrentVersion\\Uninstall\\{APP_ID}"));
-    reg_add(&uninstall, Some("DisplayName"), NAME)?;
+    reg_add(&uninstall, Some("DisplayName"), TITLE)?;
     reg_add(&uninstall, Some("DisplayVersion"), VERSION)?;
     reg_add(&uninstall, Some("Publisher"), "Anomaly")?;
     reg_add(&uninstall, Some("InstallLocation"), &dir)?;
@@ -282,6 +452,7 @@ fn remove_registry(root: &str) {
     }
     reg_delete_value(&key(root, "RegisteredApplications"), NAME);
     reg_delete_value(&key(root, "Microsoft\\Windows\\CurrentVersion\\Run"), NAME);
+    reg_delete_value(&key(root, "Microsoft\\Windows\\CurrentVersion\\Run"), SERVICE);
 }
 
 fn start_menu_shortcut() -> Result<PathBuf> {
@@ -290,7 +461,7 @@ fn start_menu_shortcut() -> Result<PathBuf> {
         .join("Windows")
         .join("Start Menu")
         .join("Programs")
-        .join("Inbox.lnk"))
+        .join("Crypt.lnk"))
 }
 
 fn create_shortcut(dir: &Path) -> Result<()> {
@@ -320,10 +491,12 @@ fn ps_path(path: &Path) -> String {
 }
 
 /// A command that waits for this process to exit, then removes it and the folder it leaves
-/// empty. A running executable cannot delete itself.
+/// empty. A running executable cannot delete itself, and it may wait for Enter first
+/// (`hold_own_console`), so the wait is for the process, not a fixed time.
 fn schedule_removal(setup: &Path, dir: &Path) -> Result<()> {
     let script = format!(
-        "Start-Sleep -Seconds 2; Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
+        std::process::id(),
         ps_path(setup),
         ps_path(dir),
     );

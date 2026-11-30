@@ -7,6 +7,8 @@
 //! - with no profile given (no INBOX_PROFILE, no RUNE_DIRS_ROOT, not a headless run, which gets a
 //!   throwaway profile), only the released app (`inbox_mac::release_signed`: the bundle
 //!   `ly.anoma.inbox`, signed by either transition Developer ID team without the lab feature) opens the real profile.
+//!   The unsigned release (that bundle signed ad hoc, `inbox_mac::adhoc_release`) doesn't, and
+//!   says it isn't signed yet (on stderr, and in a window with Quit when the system opened it).
 //!   Anything else exits with one line saying to pass a profile. INBOX_REAL_PROFILE=1 is the one
 //!   override, for a person at a terminal (docs/packaging.md); no script sets it.
 
@@ -26,8 +28,23 @@ const HELP: &str = "usage: inbox [options]
   --native with --script drives a real window); headless runs get a throwaway profile.
 
 The profile: INBOX_PROFILE=FOLDER names one; RUNE_DIRS_ROOT=FOLDER isolates the whole run (settings
-too). With neither, only a release build (on macOS, the Developer ID-signed Inbox.app) opens your
-real mail; INBOX_REAL_PROFILE=1 lets another build do it, for a person at a terminal only.";
+too). With neither, only a release build (on macOS, the Developer ID-signed Crypt.app) opens your
+real mail; an unsigned Crypt.app (signed ad hoc) doesn't. INBOX_REAL_PROFILE=1 lets another build do
+it, for a person at a terminal only.";
+
+/// Why the unsigned release (the Crypt.app bundle signed ad hoc) won't open the real profile.
+const UNSIGNED: &str = "this Crypt.app isn't signed yet, so it can't open a mail profile";
+
+fn unsigned(why: &str) -> bool {
+    cfg!(target_os = "macos") && why == UNSIGNED
+}
+
+/// Opened by the system (the Finder, the Dock, `open`), not run from a terminal or a script.
+#[cfg(target_os = "macos")]
+fn opened_by_the_system() -> bool {
+    use std::io::IsTerminal as _;
+    std::os::unix::process::parent_id() == 1 && !std::io::stderr().is_terminal()
+}
 
 /// Whether this binary may open the real profile, and why.
 pub fn real_profile_allowed() -> (bool, &'static str) {
@@ -36,9 +53,11 @@ pub fn real_profile_allowed() -> (bool, &'static str) {
     }
     #[cfg(target_os = "macos")]
     return if !crate::mailer::LAB && inbox_mac::release_signed() {
-        (true, "this is the released, Developer ID-signed Inbox.app")
+        (true, "this is the released, Developer ID-signed Crypt.app")
+    } else if !crate::mailer::LAB && inbox_mac::adhoc_release().is_some() {
+        (false, UNSIGNED)
     } else {
-        (false, "this isn't the released, Developer ID-signed Inbox.app")
+        (false, "this isn't the released, Developer ID-signed Crypt.app")
     };
     // Off a Mac there is no bundle to check: a release build (built without `lab`) opens the real
     // profile, and a development build still doesn't.
@@ -86,7 +105,8 @@ pub fn check() {
         let (may, why) = real_profile_allowed();
         println!("Inbox {}", crate::native::version());
         println!("profile schema {} (oldest readable profile: whatever its own oldest reader says)", crate::mailer::SCHEMA);
-        println!("real profile: {} ({why})", if may { "may open it" } else { "won't open it without INBOX_PROFILE, RUNE_DIRS_ROOT or a headless option" });
+        let refused = if unsigned(why) { "won't open it" } else { "won't open it without INBOX_PROFILE, RUNE_DIRS_ROOT or a headless option" };
+        println!("real profile: {} ({why})", if may { "may open it" } else { refused });
         println!("test mode: {}", if crate::mailer::LAB { "yes (a development build: test profiles, INBOX_PROFILE, RUNE_DIRS_ROOT, headless runs)" } else { "no (a release build: its own profile only)" });
         std::process::exit(0);
     }
@@ -155,6 +175,14 @@ pub fn check() {
     let given = std::env::var_os("INBOX_PROFILE").is_some() || std::env::var_os(rune::dirs::ROOT_ENV).is_some() || headless;
     if !given {
         let (may, why) = real_profile_allowed();
+        if !may && unsigned(why) {
+            eprintln!("inbox: {why}. Nothing was opened.");
+            #[cfg(target_os = "macos")]
+            if !serving(&args) && opened_by_the_system() {
+                let _quit = inbox_mac::ask("This copy of Crypt isn't signed yet, so it can't open your mail.", "", &["Quit"]);
+            }
+            std::process::exit(NOT_ALLOWED);
+        }
         if !may {
             eprintln!("inbox: {why}, so it won't open your real mail: pass a profile (INBOX_PROFILE=FOLDER, or RUNE_DIRS_ROOT=FOLDER for a whole isolated run). Nothing was opened.");
             std::process::exit(NOT_ALLOWED);

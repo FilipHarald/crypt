@@ -343,9 +343,15 @@ const EDITORIAL_SECTIONS: [SectionSpec; 8] = [
     SectionSpec { id: "seen", name: "Previously seen", query: Query::people(false), kind: SectionKind::Rows, heading: Some("Previously seen") },
 ];
 
-/// The inbox's splits: mail from people, and the rest (what the bundles' evidence says a program
-/// or a list sent). Every conversation is in exactly one.
-const SPLIT_SECTIONS: [SectionSpec; 2] = [rows("important", "Important", Query::of(&[Category::People])), rows("other", "Other", Query::ALL)];
+/// The inbox's splits: mail from people; the Feed, newsletters not read yet, one calm list to read
+/// apart from the rest (an issue read stays while the person is on the Feed, and is in Other the
+/// next time they come to it); and the rest (what the bundles' evidence says a program or a list
+/// sent). Every conversation is in exactly one.
+const SPLIT_SECTIONS: [SectionSpec; 3] = [
+    rows("important", "Important", Query::of(&[Category::People])),
+    rows("feed", "Feed", Query { categories: Some(&[Category::Newsletters]), team: None, invite: None, fresh: Some(true) }),
+    rows("other", "Other", Query::ALL),
+];
 
 pub static SPLITS: ViewSpec = ViewSpec {
     id: PresetId::Splits,

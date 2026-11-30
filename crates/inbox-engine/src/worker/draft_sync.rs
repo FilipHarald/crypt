@@ -73,7 +73,7 @@ impl Worker {
     pub(super) fn draft_other(&self, id: &str) -> Option<String> {
         self.store.draft_remote(id).ok().flatten().filter(|r| r.state == "conflict").and_then(|r| r.other)
     }
-    fn draft_notify(&self, id: &str, a: &str, server: DraftServer) {
+    pub(super) fn draft_notify(&self, id: &str, a: &str, server: DraftServer) {
         let other = if matches!(server, DraftServer::Conflict { .. }) { self.draft_other(id) } else { None };
         if self.draft_tx.send(DraftChange { id: id.into(), account: a.into(), server, other }).is_ok() {
             (self.wake)();

@@ -255,6 +255,11 @@ impl Files {
             }
         }
     }
+    /// How many decoded pictures are ready: it changes when one finishes decoding, so a view that
+    /// keeps its rows (the attachment browser's) knows to draw them again.
+    pub fn pictures_ready(&self) -> usize {
+        self.thumbs.borrow().values().filter(|i| i.is_ready()).count()
+    }
     /// The picture of a fetched image, once decoded (at `PREVIEW_PT`, large enough to recognise
     /// in a file's preview), and its size in pixels. At most `THUMBS_KEPT` are kept decoded.
     pub fn thumb(&self, path: &Path, mime: &str, bytes: u64) -> Option<(rune::Pixels, [f32; 2])> {
@@ -633,7 +638,7 @@ pub fn quarantine(file: &Path) {
     #[cfg(target_os = "macos")]
     {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _marked = std::process::Command::new("/usr/bin/xattr").arg("-w").arg("com.apple.quarantine").arg(format!("0081;{stamp:x};Inbox;")).arg(file).status();
+        let _marked = std::process::Command::new("/usr/bin/xattr").arg("-w").arg("com.apple.quarantine").arg(format!("0081;{stamp:x};Crypt;")).arg(file).status();
     }
     // Windows' equivalent: the Zone.Identifier stream, so the system checks it before it runs.
     #[cfg(target_os = "windows")]

@@ -125,7 +125,7 @@ fn deliveries(rnd: &mut Random, count: usize) -> Vec<AutoThread> {
         let body = if rnd.chance(0.75) {
             Body::Html(html::delivery(&html::Delivery { courier, color, headline: &headline, detail: &detail, step, tracking: &tracking }))
         } else {
-            Body::Plain(format!("{headline}\n\n{detail}\n\nTracking number: {tracking}\nhttps://track.example/{tracking}\n\n{courier}"))
+            Body::Plain(format!("{headline}\n\n{detail}\n\nTracking number: {tracking}\nhttps://{}/track/{tracking}\n\n{courier}", email.split_once('@').map_or("track.example", |(_, d)| d)))
         };
         out.push(one(if i % 5 == 4 { "family" } else { "personal" }, Category::Deliveries, subject, addr(courier, email), body));
     }

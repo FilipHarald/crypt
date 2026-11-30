@@ -92,7 +92,7 @@ impl Store {
         let row: Option<(Option<String>, Option<String>, Option<String>)> = self.db.query_row("SELECT json_extract(oauth,'$.app'),json_extract(oauth,'$.tenant'),json_extract(oauth,'$.source') FROM imap_accounts WHERE a=?1 AND oauth IS NOT NULL AND json_valid(oauth)", [a], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         let Some((app, tenant, source)) = row else { return Ok(None) };
         if source.as_deref() == Some("BuiltIn") {
-            return Ok(Some("Inbox".into()));
+            return Ok(Some("Crypt".into()));
         }
         let (app, tenant) = (app.unwrap_or_default(), tenant.unwrap_or_default());
         let named = if self.ms_table()? { self.db.query_row("SELECT name FROM ms_registrations WHERE app=?1 AND tenant=?2", [&app, &tenant], |r| r.get(0)).optional()? } else { None };

@@ -68,6 +68,9 @@ pub struct Frame {
     /// Microsoft accounts added here, by profile: (profile, account id, registration's ID).
     #[serde(default)]
     pub microsoft: Vec<(String, String, String)>,
+    /// The person said yes once to OpenCode's agent unsubscribing (`mail::unsub`).
+    #[serde(default)]
+    pub agent_unsubscribe: bool,
 }
 
 enum Write {

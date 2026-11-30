@@ -68,7 +68,7 @@ if [ "$mode" = debug ]; then
     cli="$output/inboxctl"
 else
     profile=release
-    output="$stage/Inbox.app"
+    output="$stage/Crypt.app"
     gui="$output/Contents/MacOS/inbox"
     cli="$output/Contents/Helpers/inboxctl"
 fi
@@ -207,7 +207,7 @@ if not re.fullmatch(r"[1-9]\d*", build):
 info = dict(
     CFBundleInfoDictionaryVersion="6.0", CFBundlePackageType="APPL",
     CFBundleExecutable="inbox", CFBundleIdentifier=app_id,
-    CFBundleName="Inbox", CFBundleDisplayName="Inbox",
+    CFBundleName="Crypt", CFBundleDisplayName="Crypt",
     CFBundleVersion=build, CFBundleShortVersionString=version,
     InboxGitCommit=stamp,
     LSMinimumSystemVersion=os.environ["MACOSX_DEPLOYMENT_TARGET"],
@@ -219,7 +219,7 @@ info = dict(
                       dict(CFBundleURLName="Inbox Invitation", CFBundleURLSchemes=["inbox"], CFBundleTypeRole="Viewer")],
     # macOS asks before an app reaches a device on the local network: an IMAP or SMTP server
     # at home or in an office is one.
-    NSLocalNetworkUsageDescription="Inbox connects to mail servers on your local network when one of your accounts uses one.",
+    NSLocalNetworkUsageDescription="Crypt connects to mail servers on your local network when one of your accounts uses one.",
     # Freed tile-sized blocks go back to the system instead of staying resident in malloc's
     # large cache (90 to 100 MB after reading through formatted mail). Launch Services sets it
     # for launches from the Finder, the Dock and `open`; the app sets it itself and relaunches
@@ -300,8 +300,8 @@ fi
 
 if [ "$action" = unsigned ]; then
     [ "$mode" = release ] || die 'Expected release mode'
-    COPYFILE_DISABLE=1 tar -C "$stage" -cf "$target/Inbox.app.tar" Inbox.app
-    echo 'Checked unsigned input for the isolated signing job: target/Inbox.app.tar'
+    COPYFILE_DISABLE=1 tar -C "$stage" -cf "$target/Crypt.app.tar" Crypt.app
+    echo 'Checked unsigned input for the isolated signing job: target/Crypt.app.tar'
     exit 0
 fi
 

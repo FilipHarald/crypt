@@ -275,8 +275,9 @@ impl Auth {
         state.file.allowed_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(name))
     }
 
-    /// Replaces them and saves. InvalidInput when one is no host name, or there are too many. One
-    /// taken away is gone whether or not that could be saved; one added is there only once it is.
+    /// Replaces them and saves. InvalidInput when one is no host name, InvalidData when there are
+    /// too many. One taken away is gone whether or not that could be saved; one added is there only
+    /// once it is.
     pub fn set_allowed_hosts(&self, hosts: &[String]) -> io::Result<Vec<String>> {
         let mut kept: Vec<String> = Vec::with_capacity(hosts.len());
         for host in hosts {
@@ -286,7 +287,7 @@ impl Auth {
             }
         }
         if kept.len() > HOSTS {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many hosts"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many hosts"));
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let was = std::mem::replace(&mut state.file.allowed_hosts, kept.clone());

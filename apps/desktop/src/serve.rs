@@ -13,6 +13,8 @@ pub fn run() -> i32 {
         return 73;
     }
     crate::native::log_panics();
+    // While no copy of the app runs, the service tells of new mail itself (`native::away`).
+    crate::native::away::start(profile.path.clone());
     // The service words the day headings: in this system's zone, clock and week, as the app does.
     let _clock = crate::clock::Ticker::start(true);
     let config = inbox_server::service::Config { options: options(&profile, false), version: crate::mailer::version() };

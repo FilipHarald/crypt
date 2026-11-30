@@ -1,4 +1,16 @@
+// A release Windows build (no `lab`) is a GUI program, so neither the app nor the background
+// service started at login opens a console window. A development build stays a console program:
+// its headless tooling prints.
+#![cfg_attr(all(windows, not(feature = "lab")), windows_subsystem = "windows")]
+
 fn main() {
+    // A GUI program has no console of its own: a run from a terminal that prints and exits
+    // (--version, --help, an option it refuses) writes to that terminal. A plain launch, a link
+    // and `--serve` never attach, so closing the terminal can't end them.
+    #[cfg(all(windows, not(feature = "lab")))]
+    if std::env::args().skip(1).any(|a| a != "--serve" && !is_link(&a)) {
+        inbox_platform::attach_parent_console();
+    }
     // First: the options, and whether this binary may open the real profile (guard.rs). Before
     // any window, store or keychain call.
     inbox_desktop::guard::check();
@@ -15,6 +27,12 @@ fn main() {
         std::process::exit(code);
     }
     inbox_desktop::run();
+}
+
+/// The `mailto:` or `inbox://` link a launch from Explorer passes (as guard.rs takes them).
+#[cfg(all(windows, not(feature = "lab")))]
+fn is_link(a: &str) -> bool {
+    a.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) || a.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("inbox://"))
 }
 
 /// macOS's allocator keeps freed large blocks resident for reuse: after reading through

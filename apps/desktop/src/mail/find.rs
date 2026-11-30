@@ -49,7 +49,7 @@ pub fn tokens(q: &str) -> Vec<Token> {
     out
 }
 
-pub const IS_VALUES: &[&str] = &["unread", "read", "starred", "unstarred"];
+pub const IS_VALUES: &[&str] = &["unread", "read", "starred", "unstarred", "unanswered", "waiting"];
 pub const HAS_VALUES: &[&str] = &["attachment"];
 /// The role words in: takes besides a label's name.
 pub const ROLE_WORDS: &[&str] = &["inbox", "sent", "drafts", "starred", "trash", "spam", "archive", "all"];
@@ -100,7 +100,7 @@ pub fn problems(q: &str, labels: &[String]) -> Problems {
             continue;
         }
         let why = match op.as_str() {
-            "from" | "to" | "cc" | "subject" => None,
+            "from" | "to" | "cc" | "subject" | "filename" => None,
             "is" if !IS_VALUES.contains(&v.as_str()) => Some(format!("is: takes {}.", IS_VALUES.join(", "))),
             "has" if !HAS_VALUES.contains(&v.as_str()) => Some("has: takes attachment.".to_owned()),
             "before" | "after" if !date_ok(&v) => Some(format!("{op}: takes a date like 2026-11-01.")),
@@ -210,7 +210,7 @@ fn could_become(op: &str, v: &str, labels: &[String]) -> bool {
         "is" => IS_VALUES.iter().any(|x| x.starts_with(v)),
         "has" => HAS_VALUES.iter().any(|x| x.starts_with(v)),
         "in" | "label" => ROLE_WORDS.iter().any(|x| x.starts_with(v)) || labels.iter().any(|l| l.starts_with(v)),
-        "before" | "after" | "older_than" | "newer_than" | "from" | "to" | "cc" | "subject" => true,
+        "before" | "after" | "older_than" | "newer_than" | "from" | "to" | "cc" | "subject" | "filename" => true,
         _ => false,
     }
 }

@@ -155,8 +155,7 @@ impl Imap {
     pub async fn preview_session(c: &Config, pw: &str) -> Result<Self> {
         Self::session(c, pw, vec![], true).await
     }
-    async fn session(c: &Config, pw: &str, known: Known, preview: bool) -> Result<Self> {
-        let (mut wire, caps) = wire::Wire::connect(c, pw, preview).await?;
+    async fn list_folders(wire: &mut wire::Wire, account: &str) -> Result<BTreeMap<String, Folder>> {
         let mut folders = BTreeMap::new();
         for d in wire.query("LIST \"\" \"*\"").await?.data {
             if let Data::List { mailbox, items, delimiter } = d {
@@ -196,11 +195,16 @@ impl Imap {
                 };
                 let display = folder_display(&name, delimiter.map(|d| d.inner()));
                 folders.insert(
-                    format!("{}:box:{}", c.name, b64(&name)),
+                    format!("{account}:box:{}", b64(&name)),
                     Folder { name, display, role },
                 );
             }
         }
+        Ok(folders)
+    }
+    async fn session(c: &Config, pw: &str, known: Known, preview: bool) -> Result<Self> {
+        let (mut wire, caps) = wire::Wire::connect(c, pw, preview).await?;
+        let folders = Self::list_folders(&mut wire, &c.name).await?;
         // CONDSTORE (round 9): enabled so EXAMINE says HIGHESTMODSEQ; a folder whose modseq and
         // count haven't moved is then not read again at all.
         let mut qresync = false;

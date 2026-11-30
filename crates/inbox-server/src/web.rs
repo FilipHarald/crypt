@@ -144,7 +144,7 @@ pub fn login_page(failed: bool) -> Response {
     };
     let username = escape(crate::USERNAME);
     page(&format!(
-        r#"<h1>Inbox</h1>
+        r#"<h1>Crypt</h1>
 {failed}<form method="post" action="/auth/login">
   <div class="field">
     <label for="username">Username</label>
@@ -178,8 +178,8 @@ pub fn connect_page(code: &str, spent: bool) -> Response {
 /// What every page becomes when this build has no web app.
 pub fn missing_page() -> Response {
     page(
-        r#"<h1>Inbox</h1>
-<p>The web app isn't included in this copy of Inbox.</p>"#,
+        r#"<h1>Crypt</h1>
+<p>The web app isn't included in this copy of Crypt.</p>"#,
     )
 }
 
@@ -191,7 +191,7 @@ fn page(content: &str) -> Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Inbox</title>
+<title>Crypt</title>
 <style>
 {STYLE}</style>
 </head>

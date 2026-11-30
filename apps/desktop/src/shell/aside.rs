@@ -43,7 +43,13 @@ fn person(k: &Kit, mail: &Mail) -> El {
         who = who.child(text(a).key("person-address").font(ty::UI).color(i.muted).truncate().w_full().selectable(true));
     }
     body = body.child(who);
-    let Some(recent) = mail.person_recent().filter(|r| !r.is_empty()) else { return body };
+    // Their files, in the attachment browser (parts/browse.rs), and their conversations, once both
+    // are known: one landing after the other would move it.
+    let Some(recent) = mail.person_recent().filter(|_| mail.browse_count().is_some()) else { return body };
+    body = body.children(crate::parts::browse::aside_line(k, mail));
+    if recent.is_empty() {
+        return body;
+    }
     let mut list = col().key("recent").role("list").label("Recent conversations").w_full().px(f::SIDE_PAD - REACH).pt(22.0);
     for s in recent {
         let subject = crate::words::subject(&s.facts.subject);

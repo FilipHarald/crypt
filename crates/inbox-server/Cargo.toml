@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 inbox-api = { path = "../inbox-api" }
+inbox-core.workspace = true
 inbox-domain = { path = "../inbox-domain" }
 inbox-engine.workspace = true
 inbox-platform.workspace = true

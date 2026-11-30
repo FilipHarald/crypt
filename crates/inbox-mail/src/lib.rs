@@ -214,6 +214,47 @@ pub fn prefixed(subject: &str, mode: Mode) -> String {
         _ => s.to_string(),
     }
 }
+/// Reply prefixes, as mail clients write them in their languages ("Re:", "AW:", "SV:", "回复:").
+const REPLY_PREFIXES: [&str; 13] = ["re", "aw", "sv", "vs", "antw", "odp", "res", "ynt", "atb", "rif", "回复", "答复", "回覆"];
+/// Forward prefixes ("Fwd:", "WG:", "TR:", "RV:", "Enc:").
+const FORWARD_PREFIXES: [&str; 6] = ["fwd", "fw", "wg", "tr", "rv", "enc"];
+/// The prefix at the start of `s` and what follows it: a word from `words`, then an optional
+/// count ("[2]", "(2)", "^2"), then ":" or "："; the rest is trimmed at its start.
+fn strip_prefix<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
+    for w in words {
+        // The words are lowercase ASCII or have no case, so this compares them in any case.
+        if !s.get(..w.len()).is_some_and(|h| h.eq_ignore_ascii_case(w)) {
+            continue;
+        }
+        let mut at = w.len();
+        let tail = &s[at..];
+        let count = tail.strip_prefix('[').and_then(|r| r.split_once(']')).or_else(|| tail.strip_prefix('(').and_then(|r| r.split_once(')'))).filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if let Some((_, after)) = count {
+            at = s.len() - after.len();
+        }
+        let tail = &s[at..];
+        if let Some(after) = tail.strip_prefix(':').or_else(|| tail.strip_prefix('：')) {
+            return Some(after.trim_start());
+        }
+    }
+    None
+}
+/// Whether a subject says it answers an earlier message: it starts with a reply prefix ("Re:",
+/// "AW:", "SV:", "回复:", "Re[2]:").
+pub fn is_reply_subject(subject: &str) -> bool {
+    strip_prefix(subject.trim_start(), &REPLY_PREFIXES).is_some()
+}
+/// A subject as a reply without References or In-Reply-To is matched to its conversation by:
+/// every leading reply and forward prefix taken off, runs of white space made one space,
+/// lowercased. Empty when nothing is left.
+pub fn thread_subject(subject: &str) -> String {
+    let all: Vec<&str> = REPLY_PREFIXES.iter().chain(FORWARD_PREFIXES.iter()).copied().collect();
+    let mut s = subject.trim();
+    while let Some(rest) = strip_prefix(s, &all) {
+        s = rest;
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
 /// `own`: every address that is the person's on this account (its address and sign-in, every
 /// send-as identity); the answered message's delivery addresses count too.
 pub fn make_draft(a: &str, own: &[String], mode: Mode, o: Option<Origin>) -> Option<Draft> {
@@ -300,7 +341,12 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
             }
         }
         if mode == Mode::ReplyAll {
-            for v in o.to.iter().chain(o.cc.iter()) {
+            // As Gmail, Outlook and Apple Mail: the sender above, then the original's To in To
+            // and its Cc in Cc; an address in both stays in To, where it was first.
+            for v in &o.to {
+                add(v, &mut d.fields.to)
+            }
+            for v in &o.cc {
                 add(v, &mut d.fields.cc)
             }
         }
@@ -765,5 +811,127 @@ pub fn join_encoded_words(s: &str) -> Option<String> {
     }
     out.push_str(&s[last..]);
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(from: &str, to: &[&str], cc: &[&str]) -> Origin {
+        Origin {
+            date_ms: None,
+            delivery_addresses: vec![],
+            thread: "t".into(),
+            mid: "<m@x.example>".into(),
+            refs: vec![],
+            reply_to: vec![],
+            from: from.into(),
+            to: to.iter().map(|v| v.to_string()).collect(),
+            cc: cc.iter().map(|v| v.to_string()).collect(),
+            subject: "x".into(),
+            text: "hi".into(),
+        }
+    }
+    fn draft(mode: Mode, o: Origin) -> Draft {
+        let own = vec!["me@here.example".to_owned(), "alias@here.example".to_owned()];
+        match make_draft("a", &own, mode, Some(o)) {
+            Some(d) => d,
+            None => panic!("no draft"),
+        }
+    }
+
+    #[test]
+    fn reply_all_keeps_the_originals_to_and_cc_apart() {
+        let d = draft(
+            Mode::ReplyAll,
+            origin(
+                "ana@x.example",
+                &["me@here.example", "Dave <dave@x.example>"],
+                &["carol@x.example", "alias@here.example"],
+            ),
+        );
+        assert_eq!(d.fields.to, ["ana@x.example", "Dave <dave@x.example>"]);
+        assert_eq!(d.fields.cc, ["carol@x.example"]);
+    }
+
+    #[test]
+    fn reply_all_uses_the_reply_to_then_the_rest_in_to() {
+        let mut o = origin("ana@x.example", &["me@here.example", "bob@x.example"], &[]);
+        o.reply_to = vec!["list@x.example".into()];
+        let d = draft(Mode::ReplyAll, o);
+        assert_eq!(d.fields.to, ["list@x.example", "bob@x.example"]);
+        assert!(d.fields.cc.is_empty());
+    }
+
+    #[test]
+    fn reply_all_to_the_persons_own_message_keeps_its_recipients() {
+        let d = draft(
+            Mode::ReplyAll,
+            origin("me@here.example", &["ana@x.example", "bob@x.example"], &["carol@x.example"]),
+        );
+        assert_eq!(d.fields.to, ["ana@x.example", "bob@x.example"]);
+        assert_eq!(d.fields.cc, ["carol@x.example"]);
+    }
+
+    #[test]
+    fn an_address_in_both_to_and_cc_stays_in_to() {
+        let d = draft(
+            Mode::ReplyAll,
+            origin(
+                "ana@x.example",
+                &["me@here.example", "bob@x.example"],
+                &["bob@x.example", "carol@x.example"],
+            ),
+        );
+        assert_eq!(d.fields.to, ["ana@x.example", "bob@x.example"]);
+        assert_eq!(d.fields.cc, ["carol@x.example"]);
+    }
+
+    #[test]
+    fn a_reply_goes_only_to_the_sender() {
+        let d = draft(
+            Mode::Reply,
+            origin("ana@x.example", &["me@here.example", "bob@x.example"], &["carol@x.example"]),
+        );
+        assert_eq!(d.fields.to, ["ana@x.example"]);
+        assert!(d.fields.cc.is_empty());
+    }
+
+    #[test]
+    fn the_subject_prefix_is_added_once() {
+        assert_eq!(prefixed("x", Mode::Reply), "Re: x");
+        assert_eq!(prefixed("RE: x", Mode::ReplyAll), "RE: x");
+        assert_eq!(prefixed("x", Mode::Forward), "Fwd: x");
+        assert_eq!(prefixed("Fw: x", Mode::Forward), "Fw: x");
+    }
+
+    #[test]
+    fn references_are_the_originals_then_its_id_each_once() {
+        let mut o = origin("ana@x.example", &["me@here.example"], &[]);
+        o.mid = "<m2@x.example>".into();
+        o.refs = vec!["<m1@x.example>".into(), "<m2@x.example>".into(), "<m1@x.example>".into()];
+        let d = draft(Mode::Reply, o);
+        assert_eq!(d.refs, ["m1@x.example", "m2@x.example"]);
+        assert_eq!(d.parent_id.as_deref(), Some("m2@x.example"));
+    }
+    #[test]
+    fn a_thread_subject_drops_every_reply_and_forward_prefix() {
+        assert_eq!(thread_subject("Re: RE: Fwd:  Budget   for Q3 "), "budget for q3");
+        assert_eq!(thread_subject("AW: SV: Termin"), "termin");
+        assert_eq!(thread_subject("Re[2]: Re(3): Plans"), "plans");
+        assert_eq!(thread_subject("回复：周会"), "周会");
+        assert_eq!(thread_subject("Re:"), "");
+        // A word that only starts like a prefix stays.
+        assert_eq!(thread_subject("Review notes"), "review notes");
+        assert_eq!(thread_subject("Resume: final"), "resume: final");
+        assert_eq!(thread_subject("RE: İstanbul trip"), "i̇stanbul trip");
+        assert_eq!(thread_subject("Ré: x"), "ré: x");
+        assert!(is_reply_subject("RE: Budget"));
+        assert!(is_reply_subject("Aw: x"));
+        assert!(is_reply_subject("回复: x"));
+        assert!(!is_reply_subject("Fwd: x"));
+        assert!(!is_reply_subject("Review notes"));
+        assert!(!is_reply_subject("Budget"));
+    }
 }
 

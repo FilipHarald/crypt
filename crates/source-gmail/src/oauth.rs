@@ -705,11 +705,11 @@ impl Flow {
     }
 }
 
-const PAGE_DONE: &str = "Google has let Inbox in. Return to Inbox, which is finishing signing in.\n\nYou can close this page.";
-const PAGE_REFUSED: &str = "You didn't allow Inbox, so nothing was added. Return to Inbox to try again.\n\nYou can close this page.";
-const PAGE_BLOCKED: &str = "Your organization doesn't let Inbox use this Google account, so nothing was added. Ask whoever runs your account, then return to Inbox.\n\nYou can close this page.";
-const PAGE_CLOSED: &str = "Signing in was stopped in Inbox, so nothing was added. Return to Inbox to sign in again.\n\nYou can close this page.";
-const PAGE_OTHER: &str = "Inbox isn't waiting for this page. Return to Inbox to sign in.\n\nYou can close this page.";
+const PAGE_DONE: &str = "Google has let Crypt in. Return to Crypt, which is finishing signing in.\n\nYou can close this page.";
+const PAGE_REFUSED: &str = "You didn't allow Crypt, so nothing was added. Return to Crypt to try again.\n\nYou can close this page.";
+const PAGE_BLOCKED: &str = "Your organization doesn't let Crypt use this Google account, so nothing was added. Ask whoever runs your account, then return to Crypt.\n\nYou can close this page.";
+const PAGE_CLOSED: &str = "Signing in was stopped in Crypt, so nothing was added. Return to Crypt to sign in again.\n\nYou can close this page.";
+const PAGE_OTHER: &str = "Crypt isn't waiting for this page. Return to Crypt to sign in.\n\nYou can close this page.";
 /// Read one HTTP request's head from the loopback socket: the full callback address.
 pub(crate) async fn read_callback(socket: &mut tokio::net::TcpStream) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(3), async {

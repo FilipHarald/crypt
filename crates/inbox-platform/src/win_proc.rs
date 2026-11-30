@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, STILL_ACTIVE};
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
@@ -101,6 +102,19 @@ pub(crate) fn configure_detached(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW.0 | CREATE_NEW_PROCESS_GROUP.0);
     // A directory every user has, which is no one's profile or install folder.
     cmd.current_dir(std::env::temp_dir());
+}
+
+/// Attaches to the console of the process that started this one when standard output goes nowhere
+/// (a GUI program started from a terminal); output already sent to a pipe or a file is left alone.
+pub(crate) fn attach_parent_console() {
+    // SAFETY: GetStdHandle only reads this process's standard output handle; no pointer is passed.
+    // (A null or invalid handle is an error.)
+    if unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_ok() {
+        return;
+    }
+    // SAFETY: AttachConsole takes a process id by value; when it fails (no parent console, or one
+    // already attached) the process is left as it was.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
 /// Starts a hidden helper that waits for `wait_pid` to exit (at most 30 s), then launches `exe`.

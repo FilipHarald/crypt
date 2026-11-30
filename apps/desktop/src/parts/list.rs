@@ -248,6 +248,19 @@ pub fn conversation_menu(mail: &Mail, key: &inbox_api::Key) -> rune::PopupMenu {
     if mail.open_key() == Some(key) {
         menu = menu.separator().item(PopupItem::new("print", w::title(w::PRINT, true)));
     }
+    // Contributed commands (contributed.rs): a row's, or the open conversation's More's.
+    let place: fn(crate::contributed::Shown) -> bool = if mail.open_key() == Some(key) { |at| at.reader } else { |at| at.row };
+    contributed_items(menu, crate::contributed::offered(mail, 1, place))
+}
+
+/// Contributed commands at a menu's end, after a separator.
+fn contributed_items(mut menu: rune::PopupMenu, entries: Vec<crate::contributed::Entry>) -> rune::PopupMenu {
+    if !entries.is_empty() {
+        menu = menu.separator();
+    }
+    for e in entries {
+        menu = menu.item(rune::PopupItem::new(format!("contributed:{}", e.id), w::title(&e.name, false)));
+    }
     menu
 }
 
@@ -275,6 +288,8 @@ pub fn menu_event(id: &str) -> Option<Event> {
                 Event::Label { collection: c.to_owned(), apply: true }
             } else if let Some(c) = other.strip_prefix("label-:") {
                 Event::Label { collection: c.to_owned(), apply: false }
+            } else if let Some(id) = other.strip_prefix("contributed:") {
+                Event::Contributed(id.to_owned())
             } else {
                 Event::MoveTo(other.strip_prefix("move:")?.to_owned())
             }
@@ -356,7 +371,8 @@ pub fn picks_menu(mail: &Mail) -> rune::PopupMenu {
     if folders {
         menu = menu.item(PopupItem::new("move", w::title(w::MOVE_TO, true)));
     }
-    menu
+    let n = if mail.picking_everything() { 0 } else { mail.picked_count() };
+    contributed_items(menu, crate::contributed::offered(mail, n, |at| at.row))
 }
 
 /// The picks' menu at `anchor`: its choices act on every pick (the picking events do).

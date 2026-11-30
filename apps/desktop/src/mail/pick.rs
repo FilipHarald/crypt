@@ -409,8 +409,18 @@ impl Mail {
         let except = std::mem::take(&mut self.pick_except);
         // Mark as read says how many it marks: the unread ones (review 7).
         let n = if matches!(what, Bulk::Read(true)) && except.is_empty() { self.dir.unread(&self.route.scope) } else { self.list.count.total.saturating_sub(except.len()) };
-        let leaving = matches!(what, Bulk::Archive | Bulk::Delete | Bulk::Move(_) | Bulk::Spam(_)) || matches!(&what, Bulk::Label { collection, apply: false } if matches!(&self.route.scope, MailScope::Mailbox(id) if id.as_str() == collection));
         let held: Vec<Key> = self.thread_keys().into_iter().filter(|k| !except.contains(k)).collect();
+        // Done keeps every row in All mail, Starred, Sent, Drafts and on a label (a reminder's
+        // leaves with it), so it leaves only where a held row actually goes (B19's rule).
+        let leaving = match &what {
+            Bulk::Archive => !held.iter().all(|k| self.archive_keeps_row(k)),
+            Bulk::Delete | Bulk::Move(_) | Bulk::Spam(_) => true,
+            Bulk::Label { collection, apply: false } => matches!(&self.route.scope, MailScope::Mailbox(id) if id.as_str() == collection),
+            _ => false,
+        };
+        // A Done that keeps every row leaves the picks as they are, as the hand-picked one does
+        // (B19); every other action here is done to the whole mailbox, with nothing picked after.
+        let keep_picks = matches!(what, Bulk::Archive) && !leaving;
         self.list.begin_batch();
         for k in &held {
             match &what {
@@ -431,10 +441,14 @@ impl Mail {
         self.list.end_batch();
         self.list.version = self.list.version.wrapping_add(1);
         self.revs.list += 1;
-        self.picked.clear();
-        self.pick_all = false;
-        self.pick_anchor = None;
-        self.picks_changed();
+        if keep_picks {
+            self.pick_except = except.clone();
+        } else {
+            self.picked.clear();
+            self.pick_all = false;
+            self.pick_anchor = None;
+            self.picks_changed();
+        }
         if leaving {
             self.set_selection(Selection::Empty);
         }
@@ -570,7 +584,8 @@ impl Mail {
         let leaves = |m: &Mail, w: &Bulk| match w {
             Bulk::Move(_) if matches!(gmail_off, Off::Nothing) && keys.iter().all(|k| !m.rights(k).move_to) => false,
             Bulk::Remind(_) => !m.reminders_here(),
-            Bulk::Archive | Bulk::Delete | Bulk::Move(_) | Bulk::Spam(_) => true,
+            Bulk::Archive => !keys.iter().all(|k| m.archive_keeps_row(k)),
+            Bulk::Delete | Bulk::Move(_) | Bulk::Spam(_) => true,
             Bulk::Label { collection, apply } => !apply && matches!(&m.route.scope, MailScope::Mailbox(id) if id.as_str() == collection),
             _ => false,
         };

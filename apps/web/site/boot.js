@@ -20,7 +20,7 @@ function say(text) {
   status.replaceChildren(text + ' ');
   const again = document.createElement('a');
   again.href = location.pathname;
-  again.textContent = 'Open Inbox again';
+  again.textContent = 'Open Crypt again';
   status.append(again);
 }
 
@@ -31,14 +31,14 @@ function failed(error) {
   const trap = error instanceof WebAssembly.RuntimeError || (error instanceof RangeError && stack.includes('wasm'));
   if (!trap || ended) return;
   ended = true;
-  console.error('Inbox stopped:', error);
+  console.error('Crypt stopped:', error);
   let last = 0;
   try { last = Number(sessionStorage.getItem(AGAIN)) || 0; } catch {}
   if (Date.now() - last < HALF_MINUTE) {
-    say('Inbox stopped twice in a row.');
+    say('Crypt stopped twice in a row.');
     return;
   }
-  try { sessionStorage.setItem(AGAIN, String(Date.now())); } catch { say('Inbox stopped.'); return; }
+  try { sessionStorage.setItem(AGAIN, String(Date.now())); } catch { say('Crypt stopped.'); return; }
   location.reload();
 }
 addEventListener('error', (e) => failed(e.error));
@@ -51,6 +51,6 @@ try {
   failed(error);
   if (!ended) {
     console.error(error);
-    say(error instanceof WebAssembly.CompileError ? 'Inbox needs a newer browser: a current Chrome, Edge, Safari or Firefox.' : 'Inbox could not start.');
+    say(error instanceof WebAssembly.CompileError ? 'Crypt needs a newer browser: a current Chrome, Edge, Safari or Firefox.' : 'Crypt could not start.');
   }
 }

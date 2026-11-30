@@ -496,8 +496,10 @@ impl Dir {
             .into_iter()
             .filter(|a| {
                 // First syncs only: an account that synced before, on any run, isn't one.
+                // A check records last_checked_ms as it starts, a failed one too, so it doesn't
+                // say the account has synced.
                 let p = self.progress(&a.info.id);
-                p.synced_ms.is_none() && p.checked_ms.is_none() && a.last_synced_ms.is_none() && a.last_checked_ms.is_none()
+                p.synced_ms.is_none() && p.checked_ms.is_none() && a.last_synced_ms.is_none()
             })
             .collect();
         let named = |list: &[&Account]| match list {
@@ -514,7 +516,8 @@ impl Dir {
         }
         let signin: Vec<&Account> = first.iter().copied().filter(|a| a.sync == SyncState::SignInNeeded).collect();
         if !signin.is_empty() {
-            return Some(format!("{} needs to be signed in again.", named(&signin)));
+            let verb = if signin.len() == 1 { "needs" } else { "need" };
+            return Some(format!("{} {verb} to be signed in again.", named(&signin)));
         }
         // Checked once, and its first download is still under way.
         let coming: Vec<&Account> = match scope {
@@ -602,12 +605,12 @@ pub fn kind_name(kind: &str) -> &'static str {
 /// name the app and "the provider").
 fn provider_sentence(kind: FailureKind) -> &'static str {
     match kind {
-        FailureKind::RateLimited => "The server asked Inbox to slow down. Trying again shortly.",
+        FailureKind::RateLimited => "The server asked Crypt to slow down. Trying again shortly.",
         FailureKind::Permission => "The server doesn't allow this.",
         FailureKind::NotFound => "This mail is no longer on the server.",
         FailureKind::InvalidRequest => "The server turned this down. Try again later.",
         FailureKind::Refused => "The server refused. Try again in a moment.",
-        FailureKind::Unavailable => "The server is unavailable for now. Inbox tries again by itself.",
+        FailureKind::Unavailable => "The server is unavailable for now. Crypt tries again by itself.",
         FailureKind::InvalidResponse => "The server's answer couldn't be read.",
         FailureKind::Limit => "This message is too large to show.",
     }
@@ -615,18 +618,18 @@ fn provider_sentence(kind: FailureKind) -> &'static str {
 
 pub fn sentence(f: Fault) -> &'static str {
     match f {
-        Fault::Offline => "The server can't be reached. Inbox tries again when it can.",
+        Fault::Offline => "The server can't be reached. Crypt tries again when it can.",
         Fault::AuthRequired => "The account needs to be signed in again.",
         Fault::Certificate => "The server's certificate isn't trusted.",
         Fault::ServerRefused => "The server refused. Try again in a moment.",
         Fault::Provider(p) => provider_sentence(p.kind),
-        Fault::Credentials => concat!("Inbox couldn't open ", mac!(keychain), ". Unlock it, then try again."),
+        Fault::Credentials => concat!("Crypt couldn't open ", mac!(keychain), ". Unlock it, then try again."),
         Fault::ReadOnly => crate::words::READ_ONLY,
         Fault::Stale => "The mailbox changed. Try again.",
-        Fault::Invalid => "Inbox can't do that here.",
-        Fault::Storage => concat!("The mail on ", mac!(), " couldn't be updated. Quit and reopen Inbox", mac!(there), "."),
-        Fault::Busy => "Another copy of Inbox has this mail open. Quit it, then try again.",
-        Fault::RateLimited(_) => "The server asked Inbox to slow down. Trying again shortly.",
-        Fault::Full | Fault::Closed => "Inbox is busy. Try again in a moment.",
+        Fault::Invalid => "Crypt can't do that here.",
+        Fault::Storage => concat!("The mail on ", mac!(), " couldn't be updated. Quit and reopen Crypt", mac!(there), "."),
+        Fault::Busy => "Another copy of Crypt has this mail open. Quit it, then try again.",
+        Fault::RateLimited(_) => "The server asked Crypt to slow down. Trying again shortly.",
+        Fault::Full | Fault::Closed => "Crypt is busy. Try again in a moment.",
     }
 }

@@ -286,14 +286,57 @@ impl Store {
     }
 }
 
+/// A day in milliseconds: how far either side of a message its subject hint reaches.
+const DAY_MS: i64 = 86_400_000;
+
+/// The addresses that are the person's on this account (its address, and an IMAP sign-in that is
+/// an address), trimmed and lowercased: submission.rs's `Store::own_addresses`, which a
+/// transaction cannot reach, read from the same tables.
+fn own_addresses(tx: &Transaction<'_>, a: &str) -> Result<Vec<String>> {
+    let mut v: Vec<String> = vec![];
+    if let Some(e) = tx.query_row("SELECT endpoint FROM accounts WHERE id=?1", [a], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() {
+        v.push(e);
+    }
+    if let Some(u) = tx.query_row("SELECT username FROM imap_accounts WHERE a=?1", [a], |r| r.get::<_, String>(0)).optional()? && u.contains('@') {
+        v.push(u);
+    }
+    Ok(v.into_iter().map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).collect())
+}
+
+/// Who a message set is made of: its entries' senders and their recipients, the person's own
+/// addresses left out, every address trimmed and lowercased.
+fn participants(tx: &Transaction<'_>, a: &str, conversation: &str, own: &[String]) -> Result<BTreeSet<String>> {
+    Ok(tx
+        .prepare("SELECT endpoint FROM entries WHERE a=?1 AND conversation=?2 AND endpoint IS NOT NULL UNION SELECT r.endpoint FROM recipients r JOIN entries e ON (e.a,e.id)=(r.a,r.entry) WHERE e.a=?1 AND e.conversation=?2 AND r.endpoint IS NOT NULL")?
+        .query_map([a, conversation], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?
+        .into_iter()
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty() && !own.contains(v))
+        .collect())
+}
+
 pub(super) fn link(
     tx: &Transaction<'_>,
     a: &str,
     conversation: &str,
     related: &[String],
 ) -> Result<()> {
+    // A subject hint (the fallback for a reply whose client left out References and In-Reply-To)
+    // follows every ordinary key: "r" for a reply, "o" otherwise, then the subject. It is never
+    // looked up as an alias of its own, so the conversation key never changes.
+    let subject_prefix = format!("{a}:subject:");
+    let mut hints: Vec<(bool, &str)> = vec![];
     let mut groups = BTreeSet::from([conversation.to_owned()]);
     for k in related {
+        if let Some(hint) = k.strip_prefix(subject_prefix.as_str()) {
+            match hint.split_once(':') {
+                Some(("r", subject)) => hints.push((true, subject)),
+                Some(("o", subject)) => hints.push((false, subject)),
+                _ => {}
+            }
+            continue;
+        }
         if let Some(cid) = tx
             .query_row(
                 "SELECT cid FROM thread_alias WHERE a=?1 AND alias=?2",
@@ -303,6 +346,67 @@ pub(super) fn link(
             .optional()?
         {
             groups.insert(cid);
+        }
+    }
+    // A reply whose client left out threading headers shares no key with what it answers: its
+    // subject, its date and its people name that conversation, which joins the group before the
+    // survivor is chosen so the merge below records the rest. Its entry is written before these
+    // links; without a date a hint says nothing at all.
+    let date = if hints.is_empty() {
+        None
+    } else {
+        tx.query_row("SELECT max(date_ms) FROM entries WHERE a=?1 AND conversation=?2", [a, conversation], |r| r.get::<_, Option<i64>>(0))?
+    };
+    if let Some(date) = date {
+        let own = own_addresses(tx, a)?;
+        let mine = participants(tx, a, conversation, &own)?;
+        for (reply, subject) in &hints {
+            // Nothing but prefixes left: it would name every conversation.
+            if subject.is_empty() {
+                continue;
+            }
+            if *reply {
+                // The newest conversation whose title says this subject (a month either side, the
+                // rule's own limit) and whose people are the message's own. Titles are compared
+                // here, not narrowed in SQL: SQLite's lower() folds ASCII only and cannot collapse
+                // white space, so an instr() filter drops titles thread_subject makes equal. Only
+                // the newest 20 equal titles are asked for their people, as the old LIMIT 20 did:
+                // each ask reads every recipient of the account, and a ticket system's thousand
+                // "Re: Support request" conversations would otherwise pay that a thousand times.
+                let mut asked = 0;
+                let mut stmt = tx.prepare("SELECT id,title FROM conversations INDEXED BY by_date WHERE a=?1 AND last_ms BETWEEN ?2 AND ?3 ORDER BY last_ms DESC")?;
+                let rows = stmt.query_map(params![a, date - 30 * DAY_MS, date + DAY_MS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for row in rows {
+                    let (cid, title) = row?;
+                    if !groups.contains(&cid) && inbox_mail::thread_subject(&title) == *subject {
+                        asked += 1;
+                        if participants(tx, a, &cid, &own)?.iter().any(|v| mine.contains(v)) {
+                            groups.insert(cid);
+                            break;
+                        }
+                        if asked == 20 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                // Its reply may have been stored first (pages arrive newest first) and recorded
+                // the hint this original looks up: taken within a month after it.
+                let reply_here: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT c.id,c.last_ms FROM thread_alias t JOIN conversations c ON (c.a,c.id)=(t.a,t.cid) WHERE t.a=?1 AND t.alias=?2",
+                        params![a, format!("{a}:subject:r:{subject}")],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((cid, last)) = reply_here
+                    && !groups.contains(&cid)
+                    && (date - DAY_MS..=date + 30 * DAY_MS).contains(&last)
+                    && participants(tx, a, &cid, &own)?.iter().any(|v| mine.contains(v))
+                {
+                    groups.insert(cid);
+                }
+            }
         }
     }
     // Deterministic survivor regardless of page boundaries or a late-arriving parent; never a
@@ -327,8 +431,16 @@ pub(super) fn link(
         )?;
         tx.execute("DELETE FROM conversations WHERE a=?1 AND id=?2", [a, other])?;
     }
-    for k in related {
+    for k in related.iter().filter(|k| !k.starts_with(subject_prefix.as_str())) {
         tx.execute("INSERT INTO thread_alias VALUES(?1,?2,?3) ON CONFLICT(a,alias) DO UPDATE SET cid=excluded.cid",[a,k,winner])?;
+    }
+    // A reply's hint is an alias too, so its original, which may arrive later, finds it; an
+    // original's hint only ever looked one up. A hint without a date did nothing, so it records
+    // nothing either.
+    for (reply, subject) in &hints {
+        if *reply && date.is_some() {
+            tx.execute("INSERT INTO thread_alias VALUES(?1,?2,?3) ON CONFLICT(a,alias) DO UPDATE SET cid=excluded.cid",params![a,format!("{a}:subject:r:{subject}"),winner])?;
+        }
     }
     refresh_group(tx, a, winner)
 }

@@ -141,7 +141,7 @@ impl Location {
         #[cfg(target_os = "macos")]
         let payload = {
             success(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(archive).arg(dir.path()))?;
-            let app = dir.path().join("Inbox.app");
+            let app = dir.path().join("Crypt.app");
             verify_bundle(&app)?;
             fs::remove_file(archive)?;
             app
@@ -229,7 +229,7 @@ impl Staged {
             let installed = Command::new(&root).args(["--appimage-extract-and-run", "--version"]).output()?;
             let running = format!("Inbox {}", super::super::version());
             if !installed.status.success() || std::str::from_utf8(&installed.stdout)?.lines().next() != Some(running.as_str()) {
-                return Err("installed Inbox changed; discarding the staged update".into());
+                return Err("installed Crypt changed; discarding the staged update".into());
             }
             lock
         };

@@ -6,11 +6,11 @@ archive=$1 out=$2 arch=$3
 mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-app="$work/Inbox.app"
+app="$work/Crypt.app"
 python3 - "$archive" "$work" <<'PY'
 import pathlib, shutil, sys, tarfile
 root = pathlib.Path(sys.argv[2])
-prefix = 'Inbox.app/Contents/'
+prefix = 'Crypt.app/Contents/'
 programs = {'MacOS/inbox', 'MacOS/inbox-network-path', 'Helpers/inboxctl', 'Helpers/inbox-network-path'}
 required = {prefix + p for p in programs | {'Info.plist'}}
 allowed = required | {prefix + 'Resources/Inbox.icns'}
@@ -34,7 +34,7 @@ plist="$app/Contents/Info.plist"
 check() { [[ "$(plutil -extract "$1" raw "$plist")" == "$2" ]]; }
 check CFBundleIdentifier ly.anoma.inbox
 check CFBundleExecutable inbox
-check CFBundleName Inbox
+check CFBundleName Crypt
 check CFBundleVersion "$CRYPT_BUILD_NUMBER"
 check InboxGitCommit "$GITHUB_SHA"
 machine=$arch; [[ "$arch" != x64 ]] || machine=x86_64
@@ -61,7 +61,7 @@ xcrun stapler validate "$app"
 spctl --assess --type execute "$app"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$out/Crypt-macos-$arch.zip"
 mkdir "$work/disk"
-/usr/bin/ditto "$app" "$work/disk/Inbox.app"
+/usr/bin/ditto "$app" "$work/disk/Crypt.app"
 ln -s /Applications "$work/disk/Applications"
 dmg="$out/Crypt-macos-$arch.dmg"
 hdiutil create -fs APFS -format UDZO -volname Crypt -srcfolder "$work/disk" "$dmg"

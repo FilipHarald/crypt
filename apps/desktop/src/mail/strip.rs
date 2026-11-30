@@ -38,10 +38,12 @@ impl Mail {
                 splits.into_iter().map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: s.active, unread: if counts { s.count.unread } else { 0 }, event: Event::SetTab(s.id) }).collect()
             }
         } else if on_pin {
-            PresetId::Splits.spec().sections.iter().map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: false, unread: 0, event: Event::SetTab(s.id) }).collect()
+            // The Feed is named where it holds something, and from a label that's unknown.
+            PresetId::Splits.spec().sections.iter().filter(|s| s.id != "feed").map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: false, unread: 0, event: Event::SetTab(s.id) }).collect()
         } else {
             return Vec::new();
         };
+        self.own_tabs(&mut out, counts && self.splits_here());
         for b in pins {
             let scope = MailScope::Mailbox(m::MailboxId::new(b.id.clone()));
             let name = if b.leaf.trim().is_empty() { b.name.clone() } else { b.leaf.clone() };
@@ -75,6 +77,12 @@ impl Mail {
         fx.push(Effect::SavePanes);
     }
 
+    /// A conversation opened from the inbox's Feed is on screen: it's set to be read (the Feed's
+    /// reading layout), with no reply box at its end (R still replies).
+    pub fn on_feed(&self) -> bool {
+        self.splits_here() && self.list.active_tab == Some("feed") && self.open_key().is_some() && self.split_shown().is_none()
+    }
+
     /// Tab and Shift-Tab: the tab before or after, round the ends.
     pub(super) fn step_tab(&mut self, delta: i32, now: f64, fx: &mut Effects) {
         let tabs = self.tabs();
@@ -82,7 +90,13 @@ impl Mail {
             return;
         }
         let at = tabs.iter().position(|t| t.active).unwrap_or(0) as i32;
-        let event = tabs[(at + delta).rem_euclid(tabs.len() as i32) as usize].event.clone();
+        let next = &tabs[(at + delta).rem_euclid(tabs.len() as i32) as usize];
+        let event = next.event.clone();
+        // A pinned label's tab has no event of its own to show it: the row scrolls to it here
+        // (the engine's splits and the person's show themselves as they change).
+        if let Event::SetScope(_) = event {
+            fx.push(Effect::RevealTab(next.key.clone()));
+        }
         fx.extend(self.step_inner(event, now));
     }
 }

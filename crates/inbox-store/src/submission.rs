@@ -303,6 +303,9 @@ impl Store {
     pub fn remember_headers(&self, a: &str, e: &str, h: &inbox_source::MailHeaders) -> Result<()> {
         headers(&self.db, a, e, h)
     }
+    /// `hold_ms`: how long it can still be taken back (10 s for the person's own; 0 for the
+    /// send check Inbox runs by itself, which nobody takes back).
+    #[allow(clippy::too_many_arguments, reason = "the frozen message's own parts")]
     pub fn hold(
         &mut self,
         d: &Draft,
@@ -311,6 +314,7 @@ impl Store {
         from: &str,
         now: i64,
         check: Option<(&str, bool)>,
+        hold_ms: i64,
     ) -> Result<i64> {
         let tx = self.db.transaction()?;
         if check.is_none()
@@ -321,7 +325,7 @@ impl Store {
         {
             return Err(Error::Invalid("stale draft"));
         }
-        tx.execute("INSERT INTO submission(a,state,due,mid,draft,raw,envelope,sender,name,check_to,reply) VALUES(?1,'held',?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![d.account,now+10_000,f.mid,json(d)?,f.raw,json(&f.envelope)?,from,name,check.map(|v|v.0),check.is_some_and(|v|v.1)])?;
+        tx.execute("INSERT INTO submission(a,state,due,mid,draft,raw,envelope,sender,name,check_to,reply) VALUES(?1,'held',?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![d.account,now+hold_ms,f.mid,json(d)?,f.raw,json(&f.envelope)?,from,name,check.map(|v|v.0),check.is_some_and(|v|v.1)])?;
         let id = tx.last_insert_rowid();
         // A continued provider draft loses its server copy once the provider accepts this one.
         if check.is_none() {
@@ -481,13 +485,16 @@ impl Store {
     }
     /// A hold never lasts more than 10 s; one due further ahead means the clock was set back,
     /// so it is due now rather than after the jump.
-    pub fn next_submission(&self, a: &str, now: i64) -> Result<Option<i64>> {
-        Ok(self.db.query_row("SELECT id FROM submission WHERE a=?1 AND ((state='held' AND (due<=?2 OR due>?2+10000)) OR state='uncertain' OR filing IN ('pending','uncertain')) ORDER BY id LIMIT 1",params![a,now],|r|r.get(0)).optional()?)
+    /// `person` false: the person's own held messages wait (the account's send check hasn't
+    /// passed yet); a check's own message, and what is already on its way, still go.
+    pub fn next_submission(&self, a: &str, now: i64, person: bool) -> Result<Option<i64>> {
+        Ok(self.db.query_row("SELECT id FROM submission WHERE a=?1 AND ((state='held' AND (due<=?2 OR due>?2+10000) AND (?3 OR check_to IS NOT NULL)) OR state='uncertain' OR filing IN ('pending','uncertain')) ORDER BY id LIMIT 1",params![a,now,person],|r|r.get(0)).optional()?)
     }
-    pub fn next_hold(&self, a: &str) -> Result<Option<i64>> {
+    /// As next_submission: `person` false leaves the person's own held messages out.
+    pub fn next_hold(&self, a: &str, person: bool) -> Result<Option<i64>> {
         Ok(self.db.query_row(
-            "SELECT min(due) FROM submission WHERE a=?1 AND state='held'",
-            [a],
+            "SELECT min(due) FROM submission WHERE a=?1 AND state='held' AND (?2 OR check_to IS NOT NULL)",
+            params![a, person],
             |r| r.get(0),
         )?)
     }

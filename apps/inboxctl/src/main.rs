@@ -1,4 +1,5 @@
 //! Gate (a) command client. The profile is always explicit; only sync constructs sources.
+mod agents;
 mod engine;
 mod keychain;
 mod plan;
@@ -23,7 +24,7 @@ const USAGE: &str = "usage: inboxctl --profile PATH [--fixture] COMMAND
   view --preset column|runway|editorial|shelf [--scope inboxes|starred|BOX] [--rows] [--page-size N --pages N] [--stack ID | --open-bundle ID | --tab ID | --all | --more]
   perf [--preset LAYOUT] [--samples N] [--sync ACCOUNT] (warm store latency and process RSS on POSIX)\n  read-timing NAME [--uncached [--pair]] [--during-backfill | --offline] [--diagnose-http] (counts, timings and optional redacted part structure)\n  preview-timing IMAP_ID [--cancel] | read-close-check GOOGLE_ID THREAD\n  directory | open ACCOUNT THREAD [--preset editorial] | reader ACCOUNT THREAD [--hydrate] | action ACCOUNT THREAD read|unread|star|unstar|archive|delete | action --stack ID archive | undo-local ID
   watch --events projection,account [--poll-ms N] [--duration-ms N] [--stall-ms N]
-  account add|test|test-add|test-discard imap --name NAME --host HOST --port N --tls implicit|starttls --user USER --read-only [--address EMAIL --identity-name NAME] [--fixture --test-ca CA --fixture-secret-file]
+  account add|test|test-add|test-discard imap --name NAME --host HOST --port N --tls implicit|starttls --user USER --read-only [--address EMAIL --identity-name NAME] [--smtp HOST:PORT [--smtp-starttls]] [--fixture --test-ca CA --fixture-secret-file]
   account add|test|cancel-check google --name NAME --oauth-config PATH [--api-base LOOPBACK_URL] --access read-only [--paste]\n  account list | account identity NAME [--address EMAIL --identity-name NAME] | account password NAME | account remove NAME | stack-preview STACK [--preset LAYOUT] [--scope SCOPE] [--limit N] | labels NAME --safe | capabilities NAME [--expect FIELD=VALUE]
   provider-facts ACCOUNT (how an IMAP or Microsoft account's servers behave; read only, addresses redacted)
   mail rights ACCOUNT | mail policy ACCOUNT [--archive ID] [--trash ID] | mail act ACCOUNT THREAD SCOPE read|unread|star|unstar|archive|trash|spam|not-spam|label-add|label-remove|move [BOX] [--offline]
@@ -34,6 +35,7 @@ const USAGE: &str = "usage: inboxctl --profile PATH [--fixture] COMMAND
   mail identities ACCOUNT | mail compose ACCOUNT [new|reply ENTRY|reply-all ENTRY|forward ENTRY] [--from ADDRESS] | mail draft-save ID REV [--to ADDRESS] [--cc ADDRESS] [--bcc ADDRESS] [--subject SUBJECT] [--body-stdin]
   mail draft-show ID | mail draft-list ACCOUNT | mail draft-discard ID REV | mail outgoing OP | mail undo-send OP | mail submit ID REV (fixture only) | mail retry-send OP (fixture only)
   mail star-check GOOGLE_ACCOUNT MESSAGE_ID | mail receipt OP | mail undo OP [--offline] | account authorize NAME --access modify --paste | account read-only NAME
+  mcp (MCP over stdio for an agent) | tool NAME [JSON] (one of its tools, as the client inboxctl) | agents | agents allow|stop CLIENT send|manage (allow: typed at a terminal) | agents forget CLIENT
   service status|stop | service hosts [add|remove NAME] (the names a proxy serves it at, over https) | pair | remote [on|off] | password [--show] [--new] (the background service; a new password signs every device out)\n  sync NAME --once [--pages N] [--timing] | sync NAME --until-caught-up [--timing] | sync --all [--measure-view] | sync --once
   list NAME --scope BOX [--offline] [--counts-only | --ids-only --limit N] | show THREAD --hydrate [--safe] [--limit N] [--diagnose-http] | probe THREAD --direct --expect unread=true|starred=true
   demo init --seed N --at TIMESTAMP --scale N | stats [--expect accounts=N,conversations=N]
@@ -189,6 +191,9 @@ fn run(args: &[&str]) -> Result<()> {
     }
     if service::handles(command) {
         return service::run(path, command);
+    }
+    if agents::handles(command) {
+        return agents::run(path, command);
     }
     if engine::handles(command) {
         return engine::run(path, command, fixture);
@@ -427,10 +432,10 @@ fn main() -> ExitCode {
                 if let ["--profile", path, ..] = args.iter().map(String::as_str).collect::<Vec<_>>().as_slice()
                     && let Some(pid) = service::owner(Path::new(path))
                 {
-                    eprintln!("inboxctl: Inbox's service has this profile open (process {pid}). Stop it with \"inboxctl --profile PATH service stop\" (and quit Inbox, which starts it again), then run this again. Nothing was done.");
+                    eprintln!("inboxctl: Crypt's service has this profile open (process {pid}). Stop it with \"inboxctl --profile PATH service stop\" (and quit Crypt, which starts it again), then run this again. Nothing was done.");
                     return ExitCode::from(75);
                 }
-                eprintln!("inboxctl: Inbox (or another inboxctl) has this profile open. Quit Inbox (⌘Q), then run this again. Nothing was done.");
+                eprintln!("inboxctl: Crypt (or another inboxctl) has this profile open. Quit Crypt (⌘Q), then run this again. Nothing was done.");
                 return ExitCode::from(75);
             }
             eprintln!("inboxctl: {e}");
@@ -454,6 +459,7 @@ fn credential_policy(c: &[&str]) -> inbox_engine::CredentialPolicy {
         ["keychain-transition", "--check"] => Read,
         // The service makes its own credential calls; asking it makes none here.
         c if service::handles(c) => None,
+        c if agents::handles(c) => None,
         // Round 12: reading Gmail's send-as list now needs the account's sign-in.
         ["mail", "identities", _, "--refresh"] => Read,
         ["directory"]

@@ -244,17 +244,24 @@ impl Worker {
             }
         }
     }
-    /// A forward carries the original's files (not its inline pictures), each as AttachPart.
-    /// A file that can't be had now (offline, too large) is left out; the person can add it.
+    /// A forward carries the original's files, then its inline pictures of 2 KB or more (the
+    /// body is plain text, so a picture reaches the recipient only as a file), each as
+    /// AttachPart. A file that can't be had now (offline, too large) is left out; the person
+    /// can add it.
     pub(super) fn forward_files(&mut self, d: Draft, a: &str, parent: &str) -> Result<Draft> {
         let Some(conversation) = self.store.conversation_for(a, parent)? else { return Ok(d) };
         let key = Key::new(a, conversation);
         let mut out = d;
-        for (part, f) in self.store.part_facts(a, parent)? {
-            if f.inline || out.attachments.len() >= blobs::FILES_PER_DRAFT {
+        let facts = self.store.part_facts(a, parent)?;
+        // Its own files in their order, then the pictures its HTML shows in place; under 2 KB
+        // a picture is a spacer, a tracking pixel or an icon a forward shouldn't carry.
+        let files = facts.iter().filter(|(_, f)| !f.inline);
+        let pictures = facts.iter().filter(|(_, f)| f.inline && f.mime.to_ascii_lowercase().starts_with("image/") && f.bytes >= 2048);
+        for (part, _) in files.chain(pictures) {
+            if out.attachments.len() >= blobs::FILES_PER_DRAFT {
                 continue;
             }
-            if let Ok((_, nd)) = self.attach_part(&out.id, key.clone(), parent.to_owned(), part) {
+            if let Ok((_, nd)) = self.attach_part(&out.id, key.clone(), parent.to_owned(), part.clone()) {
                 out = nd;
             }
         }

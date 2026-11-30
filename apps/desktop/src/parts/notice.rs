@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use crate::mail::{Event, Mail, Notice, NoticeKind, UndoRef};
-use rune::{Color, El, Transition, Tween, Tx, col, el, icon, row, text};
+use rune::{El, Transition, Tween, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::host::Host;
@@ -41,114 +41,18 @@ pub fn timer(secs: f64, region: (f32, f32)) -> Tween<[f32; 4]> {
     Tween::linear([inset, HEIGHT - 4.0, w - 2.0 * inset, 2.0], [inset, HEIGHT - 4.0, 0.0, 2.0], Duration::from_secs_f64(secs))
 }
 
-/// The notice that switches sending on where the person asked to write: "Sending isn't switched
-/// on yet." and Switch on sending; then the check's own steps (the one confirmation a test
-/// message needs, its progress, how it went), the same check as Settings › Accounts.
-#[allow(clippy::too_many_arguments)]
-fn switch_on<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, id: u64, account: &str, then: crate::compose::Mode, thread: Option<inbox_api::Key>, region: (f32, f32)) -> El {
-    use crate::accounts::{Action, CheckStage};
-    let i = theme::ink(k.dark);
-    let button = |key: &str, label: &str, strong: bool| {
-        row()
-            .key(key.to_owned())
-            .role("button")
-            .label(label.to_owned())
-            .h(32.0)
-            .px(10.0)
-            .center_y()
-            .radius(8.0)
-            .fill(if strong { i.chip } else { Color::TRANSPARENT })
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(label.to_owned()).font(weight(ty::CONTROL, 520.0)).color(i.text).a11y_hidden())
-    };
-    let check = accounts.check.as_ref().filter(|c| c.account == account && c.then.is_some());
-    let dir = mail.directory();
-    let to_name = check.and_then(|c| dir.account(&c.to)).map_or(String::new(), |a| a.info.name.clone());
-    let (words, ink, buttons): (String, Color, Vec<El>) = match check.map(|c| &c.stage) {
-        None => {
-            let (account, b) = (account.to_owned(), button("switch-on-sending", crate::words::SWITCH_ON_SENDING, true));
-            (crate::compose::CANT_SEND.to_owned(), i.text, vec![k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SwitchOnSending { account: account.clone(), then, thread: thread.clone() }, tx))])
-        }
-        Some(CheckStage::Confirm) => {
-            let to_self = check.is_some_and(|c| c.to == c.account);
-            let words = if to_self { crate::words::CHECK_SELF.to_owned() } else { crate::words::fill("This sends a test message from this account to {to}, another account of yours.", &[("to", &to_name)]) };
-            (
-                words,
-                i.text,
-                vec![
-                    k.interactive(button("notice-run-check", "Send the test", true)).on_press_tx(|s: &mut S, tx: &mut Tx| s.account(Action::RunCheck, tx)),
-                    k.interactive(button("notice-cancel-check", "Cancel", false)).on_press_tx(|s: &mut S, tx: &mut Tx| s.account(Action::CancelCheck, tx)),
-                ],
-            )
-        }
-        Some(CheckStage::Allowing) => ("To go on, allow changes for this account in Google.".to_owned(), i.text, vec![k.interactive(button("notice-cancel-check", "Cancel", false)).on_press_tx(|s: &mut S, tx: &mut Tx| s.account(Action::CancelCheck, tx))]),
-        Some(CheckStage::Running { words, .. }) => (words.clone(), i.muted, Vec::new()),
-        Some(CheckStage::Done { ok: true, words }) => (words.clone(), i.text, Vec::new()),
-        Some(CheckStage::Done { ok: false, words }) => {
-            let account = account.to_owned();
-            (
-                words.clone(),
-                k.c.danger.fg,
-                vec![
-                    k.interactive(button("notice-retry-check", "Try again", true)).on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(Action::SwitchOn(account.clone()), tx)),
-                    k.interactive(button("notice-cancel-check", "Cancel", false)).on_press_tx(|s: &mut S, tx: &mut Tx| s.account(Action::CancelCheck, tx)),
-                ],
-            )
-        }
-    };
-    let sheet = row()
-        .key(format!("notice-{id}"))
-        .role("status")
-        .label(words.clone())
-        .w(sheet_width(region))
-        .min_h(HEIGHT)
-        .py(10.0)
-        .pl(16.0)
-        .pr(7.0)
-        .gap(10.0)
-        .center_y()
-        .radius(12.0)
-        .fill(i.raised)
-        .child(text(words).key("notice-text").font(ty::UI).color(ink).wrap().grow(1.0).shrink().min_w(0.0))
-        .children(buttons);
-    let sheet = k.elevate(sheet, &k.elevation.overlay);
-    let (x, w) = if region.1 >= 280.0 + 24.0 { region } else { (0.0, f32::MAX) };
-    let layer = col().key("notice-layer").role("region").label("Notifications").absolute(x, 0.0).h_full().justify_end().items_center().pb(foot()).child(sheet);
-    if w == f32::MAX { layer.w_full() } else { layer.w(w) }
-}
 
 /// The notice's width in its pane: its own, or as the pane allows (a 440 pt list: 416).
 pub fn sheet_width(region: (f32, f32)) -> f32 {
     if region.1 >= 280.0 + 24.0 { WIDTH.min(region.1 - 24.0) } else { WIDTH }
 }
 
-pub fn notice<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, timer: Option<&Tween<[f32; 4]>>, region: (f32, f32)) -> Option<El> {
+pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, region: (f32, f32)) -> Option<El> {
     // Under a sheet (one up from before it opened) it isn't drawn over the sheet's own words.
-    if matches!(mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. }) {
+    if matches!(mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. } | crate::mail::Overlay::Rule { .. } | crate::mail::Overlay::Shortcuts) {
         return None;
     }
-    // A send check started where the person asked to write holds this place until it ends,
-    // whatever notice came meanwhile (new mail, another action's): the steps can't be lost.
-    // A check started from a notice keeps that place while it asks something of the person (the
-    // confirmation, allowing changes, a failure's Try again). While it runs it shows there only
-    // when no other notice is up: another action's notice (a delete's Undo) comes first.
-    if let Some(c) = accounts.check.as_ref()
-        && let Some(then) = c.then
-    {
-        let asks = matches!(c.stage, crate::accounts::CheckStage::Confirm | crate::accounts::CheckStage::Allowing | crate::accounts::CheckStage::Done { ok: false, .. });
-        let free = matches!(mail.notice(), Notice::None | Notice::Shown { undo: UndoRef::SwitchOn { .. }, .. });
-        if asks || free {
-            return Some(switch_on::<S>(k, mail, accounts, 0, &c.account.clone(), then, c.thread.clone(), region));
-        }
-    }
     let Notice::Shown { id, kind, text: what, subject, undo, .. } = mail.notice() else { return None };
-    // Sending off where the person asked to write: the send check, here, in the notice's place.
-    if let UndoRef::SwitchOn { account, then, thread } = undo {
-        return Some(switch_on::<S>(k, mail, accounts, *id, account, *then, thread.clone(), region));
-    }
     let i = theme::ink(k.dark);
     let glyph = match kind {
         NoticeKind::Archived => &icons::ARCHIVE,
@@ -177,7 +81,7 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
     // fact from elsewhere, a state) carry UndoRef::None; a late notice about an action passes its
     // op (Mail::show_late_notice_about), which offers Undo while that action is what Undo takes
     // back now.
-    let undo = matches!(undo, UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_)).then_some(());
+    let undo = matches!(undo, UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_)).then_some(());
     let label = match &subject {
         Some(s) => format!("{what}: {s}"),
         None => what.clone(),

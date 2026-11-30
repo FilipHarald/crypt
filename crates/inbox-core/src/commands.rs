@@ -21,6 +21,8 @@ pub enum Group {
     Density,
     Appearance,
     Settings,
+    /// A question's answer: the conversations it comes from (the app's know.rs).
+    Answer,
 }
 
 impl Group {
@@ -34,6 +36,7 @@ impl Group {
             Group::Density => "Density",
             Group::Appearance => "Appearance",
             Group::Settings => "Settings",
+            Group::Answer => "Answer",
         }
     }
 }
