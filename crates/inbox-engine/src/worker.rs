@@ -1879,9 +1879,9 @@ impl Worker {
             }
             Command::Test(AccountInput::Microsoft(_)) => return Err(Fault::Invalid),
             Command::Add(AccountInput::Google(i)) => {
-                // One consent, to read and change mail (gmail.modify): a mail app that can't
-                // archive isn't one, and Google verifies gmail.readonly and gmail.modify alike
-                // (both restricted). Test stays read-only.
+                // One consent, to read and change mail (gmail.modify, the only scope asked): a mail
+                // app that can't archive isn't one. Test asks for the same scope and stays
+                // read-only.
                 self.google_auth(id, i, true, true)?;
                 return Ok(());
             }

@@ -15,8 +15,9 @@ const random = () => randomBytes(32).toString("base64url");
 // as a person's own client (inboxctl google-client add NAME --id ID --secret-stdin).
 const googleId = () => String(100000000000 + Math.floor(Math.random() * 899999999999)) + "-" + [...randomBytes(16)].map(b => "abcdefghijklmnopqrstuvwxyz0123456789"[b % 36]).join("") + ".apps.googleusercontent.com";
 const ro = "https://www.googleapis.com/auth/gmail.readonly", rw = "https://www.googleapis.com/auth/gmail.modify";
-// The scope parameter is a space-separated list (RFC 6749 §3.3): since engine round 7 the first
-// consent asks for both ("readonly modify"), as Google's consent page then offers each.
+// The scope parameter is a space-separated list (RFC 6749 §3.3). The app asks gmail.modify alone
+// (google/scopes); builds from engine round 7 until then asked both ("readonly modify"), so both
+// forms are still granted, as Google grants whatever the consent screen allows.
 const scopes = (s: string) => s.split(" ").filter(Boolean);
 const redirect = "http://127.0.0.1:38921/v1/oauth/google/callback";
 type Client = { secret: string; address: string };
