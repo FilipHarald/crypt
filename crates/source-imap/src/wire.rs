@@ -436,16 +436,24 @@ impl Wire {
     pub(super) async fn command(&mut self, body: CommandBody<'static>) -> Result<Reply> {
         let partial =
             self.reply_items == 128 && matches!(body, CommandBody::Fetch { uid: true, .. });
+        // A SEARCH answers in one line at the end: allow it a longer silence.
+        let idle = Duration::from_secs(if matches!(body, CommandBody::Search { .. }) { 300 } else { 30 });
         let cmd = Command::new("G", body).map_err(|_| Error::Protocol)?;
         self.client.enqueue_command(cmd);
-        timeout(Duration::from_secs(30), async {
+        // Local patch: the 30 s limit is for silence, not for the whole command. Some servers
+        // stream a whole-mailbox UID SEARCH/FETCH slowly but steadily (Purelymail: ~45
+        // messages/s, so minutes for a large folder); a fixed limit failed every first sync.
+        timeout(Duration::from_secs(3600), async {
             let mut reply = Reply {
                 data: vec![],
                 codes: vec![],
                 skipped: 0,
             };
             loop {
-                let ev = match self.stream.next(&mut self.client).await {
+                let next = timeout(idle, self.stream.next(&mut self.client))
+                    .await
+                    .map_err(|_| Error::Offline)?;
+                let ev = match next {
                     Ok(ev) => ev,
                     Err(imap_next::stream::Error::State(
                         imap_next::client::Error::MalformedMessage { discarded_bytes },
