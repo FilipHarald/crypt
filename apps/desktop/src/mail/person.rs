@@ -19,6 +19,9 @@ pub struct Person {
     /// Whose column it is: a lowercased address.
     address: String,
     due: f64,
+    /// The pointer moved the cursor: the person the column showed then (none where it showed no
+    /// one) stays until it has rested, so sweeping the pointer across rows doesn't flash names.
+    held: Option<Held>,
     /// The halves of the question still to ask (from them, to them), and the one out.
     ask: Vec<bool>,
     busy: bool,
@@ -28,6 +31,24 @@ pub struct Person {
     last: Option<(String, Option<String>)>,
 }
 
+impl Person {
+    /// The pointer moved the cursor: the column keeps the person it showed until the move has
+    /// rested, so sweeping the pointer across rows doesn't flash names.
+    pub(super) fn hold(&mut self, shown: Option<(String, Option<String>)>, here: Option<Key>, now: f64) {
+        // A move in a sweep that's still waiting keeps what it showed, and waits from this move.
+        if let Some(held) = &mut self.held {
+            held.due = now + REST;
+            return;
+        }
+        self.held = Some(Held { who: shown, here, due: now + REST });
+    }
+
+    /// A key's or a click's move: the column shows the person the cursor is on at once.
+    pub(super) fn show_now(&mut self) {
+        self.held = None;
+    }
+}
+
 /// Mail from whoever the command menu's words name.
 #[derive(Clone, Debug, Default)]
 struct Named {
@@ -35,6 +56,16 @@ struct Named {
     asked: String,
     words: String,
     hits: Vec<Summary>,
+}
+
+/// What the right column shows while a pointer's move settles: the person it showed before it,
+/// and when that move has rested.
+#[derive(Clone, Debug)]
+struct Held {
+    who: Option<(String, Option<String>)>,
+    /// The conversation the column left out of that person's list when it was held.
+    here: Option<Key>,
+    due: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -86,13 +117,32 @@ impl Mail {
     /// message being written, several picked, a row with no one else in it); while the list is
     /// settling and the row isn't in it yet, the person it last showed.
     pub fn person(&self) -> Option<(String, Option<String>)> {
+        // The pointer moved the cursor and it hasn't rested: the column keeps the person it
+        // showed (none where it showed no one), so sweeping the pointer across rows doesn't
+        // flash names. A message being written, the picks, the drafts or a search still take it.
+        if let Some(held) = &self.who.held
+            && !self.about_something_else()
+        {
+            return held.who.clone();
+        }
+        self.person_for_cursor()
+    }
+
+    /// Something other than the cursor's row is what the column is about: a message being written,
+    /// the picks, the drafts, the scheduled messages, a search with nothing found.
+    fn about_something_else(&self) -> bool {
+        self.composing_new() || self.picking() || self.in_drafts() || self.in_scheduled() || (self.finder.is_some() && self.found_hits().is_empty() && self.open_key().is_none())
+    }
+
+    /// The person the cursor's row is with, as `person` has it when no pointer's move is waiting.
+    fn person_for_cursor(&self) -> Option<(String, Option<String>)> {
         // A message being written: its first recipient, once there is one.
         if self.composing_new() {
             let (name, address) = self.writing_to.clone().filter(|(_, a)| self.own_account(a).is_none())?;
             return Some((if name.trim().is_empty() { address.clone() } else { name }, Some(address)));
         }
         // Nor while searching with nothing found (or typed): the row under it isn't the search's.
-        if self.picking() || self.in_drafts() || self.in_scheduled() || (self.finder.is_some() && self.found_hits().is_empty() && self.open_key().is_none()) {
+        if self.about_something_else() {
             return None;
         }
         // A list on its way, an Undo's row still awaited: the row it lands on isn't in it yet,
@@ -129,9 +179,14 @@ impl Mail {
         let address = self.person()?.1?.to_lowercase();
         let k = self.who.known.iter().find(|k| k.address == address)?;
         let (from, to) = (k.from.as_ref()?, k.to.as_ref()?);
-        let here = match self.cursor() {
-            Some(Item::Thread(key)) if !self.composing_new() => Some(key),
-            _ => None,
+        // The conversation left out is the one the column was about when it was held: a pointer's
+        // move doesn't put another of that person's conversations in or take one out.
+        let here = match &self.who.held {
+            Some(held) => held.here.clone(),
+            None => match self.cursor() {
+                Some(Item::Thread(key)) if !self.composing_new() => Some(key),
+                _ => None,
+            },
         };
         let mut all: Vec<&Summary> = from.iter().chain(to).filter(|s| Some(&s.key) != here.as_ref()).collect();
         all.sort_by_key(|s| std::cmp::Reverse(s.facts.date));
@@ -148,7 +203,17 @@ impl Mail {
 
     /// After anything that may have moved the cursor: when to look again, if it's someone else.
     pub(super) fn person_moved(&mut self, now: f64) -> Option<f64> {
-        let person = self.person();
+        // The pointer moved the cursor: nothing is shown for the new row, or asked for, until it
+        // has rested (a key's or a click's move lets go at once, in set_selection). So a sweep
+        // across rows leaves the column as it was; the first frame after the rest shows the
+        // person it ended on.
+        if let Some(held) = &self.who.held {
+            if now < held.due {
+                return None;
+            }
+            self.who.held = None;
+        }
+        let person = self.person_for_cursor();
         // Kept while the list is settling (the column holds it); a row that's here with no one
         // else in it, or a list that has landed with no one, keeps no one.
         let present = matches!(self.cursor(), Some(Item::Thread(key)) if self.summary(&key).is_some());

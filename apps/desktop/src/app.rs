@@ -4664,7 +4664,7 @@ impl Host for App {
         // cursor in every frame, never a smear of fills fading in and out.
         // So too when a row leaves under it (archive, delete, move): the next row is the
         // cursor the frame it takes the place (appearance 45).
-        if matches!(event, Event::Move(_) | Event::Point(_) | Event::Activate(_) | Event::PointerMoved | Event::Archive | Event::Delete | Event::MoveTo(_) | Event::Bound(..)) {
+        if matches!(event, Event::Move(_) | Event::Point(_) | Event::Activate(_) | Event::Hover(..) | Event::Archive | Event::Delete | Event::MoveTo(_) | Event::Bound(..)) {
             tx.color_motion(rune::Spring::NONE);
         }
         if matches!(&event, Event::Archive | Event::Delete | Event::MoveTo(_)) || matches!(&event, Event::Bound(_, e) if matches!(**e, Event::Archive | Event::Delete | Event::MoveTo(_))) {

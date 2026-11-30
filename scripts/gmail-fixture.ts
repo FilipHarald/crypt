@@ -1,12 +1,12 @@
-// bun scripts/gmail-fixture.ts EMPTY_DIRECTORY [gmail-adapter checkout]
+// bun scripts/gmail-fixture.ts EMPTY_DIRECTORY [gmail-adapter folder, default tools/gmail-adapter]
 // Two disposable loopback accounts. Delivery is in memory and never leaves this server.
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { resolve, join } from "node:path";
 const dir = Bun.argv[2];
-if (!dir) throw new Error("usage: bun scripts/gmail-fixture.ts EMPTY_DIRECTORY [gmail-adapter checkout]");
+if (!dir) throw new Error("usage: bun scripts/gmail-fixture.ts EMPTY_DIRECTORY [gmail-adapter folder]");
 mkdirSync(dir, { recursive: true, mode: 0o700 });
-const root = resolve(Bun.argv[3] ?? join(process.env.HOME!, "dev/gmail-adapter"));
+const root = resolve(Bun.argv[3] ?? join(import.meta.dir, "../tools/gmail-adapter"));
 const { createGmailAdapter } = await import(join(root, "src/index.ts"));
 const { createMemoryDriver } = await import(join(root, "src/drivers/memory/index.ts"));
 const driver = createMemoryDriver();

@@ -53,15 +53,17 @@ pub fn set_keys_driving(on: bool) {
     KEYS_DRIVING.with(|k| k.set(on));
 }
 
-/// The row's surface: inset from the pane's edges, a faint fill under the pointer, a calm one
-/// on the cursor's row, a step quieter while the keys are in the conversation beside it.
+/// The row's surface: inset from the pane's edges, a faint fill on the cursor's row, a step
+/// quieter while the keys are in the conversation beside it.
 fn frame(k: &Kit, height: f32, state: RowState, content: El) -> El {
     let i = theme::ink(k.dark);
 // The row's words are its label (thread_label); its parts, and the hover-only Archive and
     // Star, aren't read again one by one (appearance 42). The keys and the menu do what they do.
     let mut inner = row().key("row").w_full().h(height).pl(f::pad()).pr(f::end() - f::inset()).radius(8.0).cursor(rune::Cursor::Pointer).child(content.a11y_hidden());
+    // The fill is the cursor's alone; under the pointer the quick actions still show, once it
+    // has moved since the keys did.
     if !KEYS_DRIVING.with(std::cell::Cell::get) {
-        inner = k.interactive(inner.hover_group().hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT));
+        inner = inner.hover_group().hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT);
     }
     inner = match state {
         RowState::Rest => inner,

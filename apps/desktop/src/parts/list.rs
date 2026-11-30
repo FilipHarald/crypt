@@ -124,6 +124,16 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         Some(n) => row.position_in_set(n, list.count.total.max(n)),
         None => row,
     };
+    // The pointer moves the cursor as a key does, so the keys act on the row under it; only a
+    // move's new point counts, so a row that slides under a still pointer doesn't take it. Not
+    // under a finger, which has no hover.
+    let row = match &item {
+        Some(item) if !inbox_html_rune::touch() => {
+            let under = item.clone();
+            row.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut rune::Tx| s.send(Event::Hover(under.clone(), [p.window_x, p.window_y]), tx))
+        }
+        _ => row,
+    };
     match pressed {
         Some(Item::Thread(key)) => {
             let item = Item::Thread(key.clone());
@@ -509,12 +519,6 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         .scroll_margin(margin(look, KEY))
         // Tab and Shift-Tab step the inbox's splits while the list has the keys.
         .on_key(step_tabs::<S>)
-        // Hover comes back once the pointer moves after the keys have been driving.
-        .on_pointer_move_local(|s: &mut S, _p, tx: &mut rune::Tx| {
-            if s.mail().keys_driving() {
-                s.send(Event::PointerMoved, tx);
-            }
-        })
         .child(content)
         .items_center();
     // Jumping far through the list (the scroll bar dragged, End): the month it's reached, in a

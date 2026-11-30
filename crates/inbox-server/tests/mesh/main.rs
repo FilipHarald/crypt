@@ -3,7 +3,7 @@
 //! fetching through its own counting door to the Gmail stand-in. Every scenario is asserted by what
 //! the stores, Gmail and the servers' own APIs say.
 //!
-//! It needs bun and the gmail-adapter checkout scripts/gmail-fixture.ts imports (~/dev/gmail-adapter),
+//! It needs bun and the gmail-adapter checkout scripts/gmail-fixture.ts imports (tools/gmail-adapter in this repo),
 //! and sqlite3 to read the stores; nothing past loopback, no keychain, no real profile. The Gmail
 //! poll is 500 ms; everything else is as the app has it.
 //!
@@ -69,7 +69,7 @@ async fn pair(w: &World, follower_signed_in: bool, mail: usize) -> (Server, Serv
 
 /// 1. A server with nothing joins one that has the mail, and has the same mail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s01_a_follower_is_seeded_with_the_same_mail() {
     let began = Instant::now();
     let w = World::new("seed").await;
@@ -109,7 +109,7 @@ async fn s01_a_follower_is_seeded_with_the_same_mail() {
 
 /// 2. New mail and a change made on the lead are on the follower within a second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s02_a_live_change_on_the_lead_reaches_the_follower() {
     let began = Instant::now();
     let w = World::new("live").await;
@@ -163,7 +163,7 @@ async fn s02_a_live_change_on_the_lead_reaches_the_follower() {
 /// 3. A follower that is signed in hands its change to the lead, and its undo after it: both are
 /// made at Gmail by the lead, and the follower asks Gmail for nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s03_a_write_handed_from_the_follower_settles_with_its_undo() {
     let began = Instant::now();
     let w = World::new("hand").await;
@@ -211,7 +211,7 @@ async fn s03_a_write_handed_from_the_follower_settles_with_its_undo() {
 /// 4. The lead stops as the service stops: the other leads at once, from where the lead was, and
 /// downloads nothing again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s04_a_clean_stop_hands_over_with_no_new_download() {
     let began = Instant::now();
     let w = World::new("release").await;
@@ -267,7 +267,7 @@ async fn s04_a_clean_stop_hands_over_with_no_new_download() {
 /// 5. The lead dies without a word: the other takes over once it hasn't been heard for 90 s, and
 /// not before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s05_a_silent_death_is_taken_over_after_the_timeout() {
     let began = Instant::now();
     let w = World::new("death").await;
@@ -299,7 +299,7 @@ async fn s05_a_silent_death_is_taken_over_after_the_timeout() {
 /// 6. Parted, both lead after the timeout and each fetches on its own; healed, one lead is left and
 /// both stores are the same, the change made while parted included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s06_a_partition_heals_to_one_lead_and_equal_stores() {
     let began = Instant::now();
     let w = World::new("split").await;
@@ -368,7 +368,7 @@ async fn s06_a_partition_heals_to_one_lead_and_equal_stores() {
 /// by id alone would give it to the joiner), past the time rank could move it, and the joiner pulls
 /// the inviter's feed within a second and stops asking Gmail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s07_a_join_leaves_the_account_with_the_inviter_and_the_joiner_pulls_at_once() {
     let began = Instant::now();
     let w = World::new("join").await;
@@ -441,7 +441,7 @@ async fn s07_a_join_leaves_the_account_with_the_inviter_and_the_joiner_pulls_at_
 /// send a Message-ID of its own, so the Sent copy can't be found by the one sent. With the
 /// Message-ID kept, the copy is found and the send is done, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s08_a1_a_send_whose_answer_is_lost_is_never_sent_twice() {
     let began = Instant::now();
     tokio::join!(
@@ -512,7 +512,7 @@ async fn lost_with_message_id_kept() {
 /// 9. A server with no sign-in for the account gives its send to the lead, which sends it once; what
 /// became of it (accepted) and the sent copy come back to it by the feed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s09_a_server_with_no_sign_in_relays_its_send() {
     let began = Instant::now();
     let w = World::new("relay").await;
@@ -617,7 +617,7 @@ async fn key_session(server: &Server, device: &str, app: &Identity) -> Option<St
 /// devices the others brought (paired with a key, vouched by another Mac); what it paired itself
 /// stays there, and the others keep what they paired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s10_a_removal_cuts_a_live_poll_and_the_removed_server_refuses_the_meshs_devices() {
     let began = Instant::now();
     let w = World::new("remove").await;
@@ -788,7 +788,7 @@ async fn s10_a_removal_cuts_a_live_poll_and_the_removed_server_refuses_the_meshs
 /// 11. One server alone: it fetches, sends and changes mail as before, opens no listener for others
 /// and writes no marks for a feed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs bun and a gmail-adapter checkout (INBOX_GMAIL_ADAPTER or ~/dev/gmail-adapter)"]
+#[ignore = "needs bun; run with --ignored"]
 async fn s11_a_lone_server_opens_no_listener_and_writes_no_marks() {
     let began = Instant::now();
     let w = World::new("alone").await;

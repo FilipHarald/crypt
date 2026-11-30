@@ -189,7 +189,7 @@ Keep the arguments **in the same order**. The first command sends the fixed subj
 
 ## Headless submission fixtures
 
-`bun scripts/gmail-fixture.ts "$EMPTY_DIR" "$HOME/dev/gmail-adapter"` runs the two-account Gmail look-alike on a random loopback port. It prints its origin, and creates private alpha.env and beta.env sign-in configurations. Use each with a separate `account add google --name alpha|beta ... --api-base "$ORIGIN" --access read-only --paste` in the **same** marked profile, then authorize modify. Each has a cross-domain alias. The server routes only to its own mailboxes; it never sends to the internet. For GreenMail use two distinct logins, set `--address` on both, and test SMTP with `--filing append` and a real writable folder. Fixture SMTP uses the IMAP fixture CA on loopback only.
+`bun scripts/gmail-fixture.ts "$EMPTY_DIR"` runs the two-account Gmail look-alike on a random loopback port. It prints its origin, and creates private alpha.env and beta.env sign-in configurations. Use each with a separate `account add google --name alpha|beta ... --api-base "$ORIGIN" --access read-only --paste` in the **same** marked profile, then authorize modify. Each has a cross-domain alias. The server routes only to its own mailboxes; it never sends to the internet. For GreenMail use two distinct logins, set `--address` on both, and test SMTP with `--filing append` and a real writable folder. Fixture SMTP uses the IMAP fixture CA on loopback only.
 
 ```sh
 "$CTL" --profile "$FIXTURE_PROFILE" --fixture mail identities alpha

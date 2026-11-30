@@ -764,8 +764,9 @@ pub enum Event {
     Unschedule(u64),
     /// A Scheduled row pressed: its message opened.
     OpenScheduled(usize),
-    /// The pointer moved over the list: hover shows again.
-    PointerMoved,
+    /// The pointer moved onto a row, at this point in the window: the row takes the cursor, as a
+    /// key's move would. Only a new point counts, so a row sliding under a still pointer doesn't.
+    Hover(Item, [f32; 2]),
     /// Shift-Z: do again what Z took back.
     Redo,
     /// The person is at the list's top: nothing new waits above.
@@ -2222,6 +2223,9 @@ pub struct Mail {
     redoing: bool,
     /// The keys are moving the cursor: rows show no hover until the pointer moves again.
     keys_driving: bool,
+    /// The point the pointer last moved to over a row: a row that slides under a still pointer
+    /// doesn't take the cursor.
+    hover_at: Option<[f32; 2]>,
     /// When the keys last stepped to a conversation, and when the window last had a key.
     stepped_at: f64,
     /// The right column's person.
@@ -2480,6 +2484,7 @@ impl Mail {
             redone: Vec::new(),
             redoing: false,
             keys_driving: false,
+            hover_at: None,
             stepped_at: f64::NEG_INFINITY,
             who: person::Person::default(),
             home: MailScope::Inboxes,
@@ -7752,12 +7757,7 @@ impl Mail {
                 }
                 self.move_cursor(delta, &mut fx);
             }
-            Event::PointerMoved => {
-                if self.keys_driving {
-                    self.keys_driving = false;
-                    self.revs.list += 1;
-                }
-            }
+            Event::Hover(item, at) => self.hover(item, at, now),
             Event::Activate(item) => self.activate(item, Focus::List, &mut fx),
             Event::ActivateBeside(key) => {
                 self.beside = true;
@@ -9311,6 +9311,9 @@ impl Mail {
 
     fn set_selection(&mut self, next: Selection) {
         self.gap = None;
+        // A key's, a click's or the list's own move shows the next person at once; a pointer's
+        // move keeps what the column showed until it has rested (Mail::hover).
+        self.who.show_now();
         // The default layout previews the cursor's conversation beside the list without
         // reading it.
         if self.previews()
@@ -9454,6 +9457,33 @@ impl Mail {
             return;
         }
         self.set_selection(Selection::Cursor(item));
+    }
+
+    /// The pointer moved onto a row: that row is the cursor, as a key's move would make it, and
+    /// hover shows again after the keys have been driving. Only a move's new point counts, so a
+    /// row that slides under a still pointer (a scroll, mail arriving, an archive) doesn't take
+    /// it; nor does the pointer move the cursor while a row is being dragged, and while the
+    /// reader or a new message covers the list the list doesn't take it either. The column keeps
+    /// the person it showed until this move has rested, so sweeping the pointer across rows
+    /// doesn't flash names.
+    fn hover(&mut self, item: Item, at: [f32; 2], now: f64) {
+        if self.hover_at == Some(at) {
+            return;
+        }
+        self.hover_at = Some(at);
+        if self.keys_driving {
+            self.keys_driving = false;
+            self.revs.list += 1;
+        }
+        if self.list_shown() && self.overlay == Overlay::None && self.row_drag.is_none() {
+            let shown = self.person();
+            let here = match self.cursor() {
+                Some(Item::Thread(key)) => Some(key),
+                _ => None,
+            };
+            self.point(item);
+            self.who.hold(shown, here, now);
+        }
     }
 
     fn move_cursor(&mut self, delta: i32, fx: &mut Effects) {

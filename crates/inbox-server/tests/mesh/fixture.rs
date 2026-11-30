@@ -175,7 +175,7 @@ impl Gmail {
         let said: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         let Some(origin) = said["origin"].as_str().map(str::to_owned) else {
             let _ = child.kill();
-            panic!("the Gmail stand-in didn't start (it imports ~/dev/gmail-adapter): {line:?}");
+            panic!("the Gmail stand-in didn't start (it imports tools/gmail-adapter): {line:?}");
         };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
