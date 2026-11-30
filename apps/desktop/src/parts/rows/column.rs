@@ -90,6 +90,8 @@ fn marks(k: &Kit, mail: &Mail, t: &Summary, look: RowLook) -> El {
         None if t.facts.draft || mail.has_draft(&t.key) => r = r.child(crate::parts::compose::draft_word(k)),
         None => {}
     }
+    // A fresh sign-in code, or a smart card's glyph (parts/glance.rs).
+    r = r.children(crate::parts::glance::row_mark(k, mail, t));
     if t.facts.attachment {
         r = r.child(icon(&icons::PAPERCLIP, 14.0).color(i.faint));
     }
@@ -155,14 +157,24 @@ fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool, matched_address: Optio
 
 /// The time's column: the time, and in its place under the pointer Done and Remind me. Nothing
 /// else in the row moves or goes. Not under a finger, which couldn't see what it pressed.
-fn time_column<S: Host>(k: &Kit, mail: &Mail, t: &Summary, headed: bool) -> El {
+fn time_column<S: Host>(k: &Kit, mail: &Mail, t: &Summary, headed: bool, state: RowState) -> El {
     let slot = row().key("meta").w(TIME).h_full().center_y().justify_end();
     let time = time(k, mail, t, headed);
     let (done, remind) = (mail.rights(&t.key).archive, !mail.picking() && mail.can_remind(&t.key));
-    if f::touch() || !(done || remind) {
+    // A fresh sign-in code's row offers Copy code in Remind me's place (parts/glance.rs).
+    let copy = crate::parts::glance::copy_quick::<S>(k, mail, t);
+    let remind = remind && copy.is_none();
+    // Contributed commands shown under the pointer (contributed.rs), before Done and Remind me.
+    let more = crate::parts::agents::hover_buttons::<S>(k, mail, &t.key);
+    if f::touch() || !(done || remind || copy.is_some() || more.is_some()) {
         return slot.child(time);
     }
-    let quick = hover_actions::<S>(k, &Item::Thread(t.key.clone()), done, remind).pin(None, Some(0.0), Some(-6.0), Some(0.0)).group_opacity(0.0, 1.0);
+    let quick = hover_actions::<S>(k, &Item::Thread(t.key.clone()), done, remind);
+    let quick = match copy {
+        Some(c) => row().center_y().child(c).child(quick),
+        None => quick,
+    };
+    let quick = crate::parts::agents::beside(k, more, quick, state).pin(None, Some(0.0), Some(-6.0), Some(0.0)).group_opacity(0.0, 1.0);
     slot.child(time.group_opacity(1.0, 0.0)).child(quick)
 }
 
@@ -337,7 +349,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             let words = crate::parts::rows::arrived_short(mail, t).map(|a| text(a).key("arrived-at").font(ty::META).color(i.faint).truncate().shrink().a11y_hidden());
             row().w(ARRIVED).min_w(ARRIVED).center_y().children(words)
         });
-        let end = row().gap(12.0).center_y().child(marks(k, mail, t, look)).children(arrived).child(time_column::<S>(k, mail, t, found.matches.is_none()));
+        let end = row().gap(12.0).center_y().child(marks(k, mail, t, look)).children(arrived).child(time_column::<S>(k, mail, t, found.matches.is_none(), state));
         row()
             .key("body")
             .w_full()

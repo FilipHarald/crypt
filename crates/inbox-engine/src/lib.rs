@@ -1,11 +1,13 @@
 //! Embedded on-device backend. The handle neither opens files nor waits for the worker.
 mod api;
+mod knowing;
 mod list;
 mod log;
 pub mod mesh;
 pub use log::{LogLine, recent_log};
 mod read;
 mod worker;
+mod impostor;
 pub use api::*;
 /// The test-only environment readers (inbox-source), for the app.
 pub use inbox_source::{lab_var, lab_var_os};

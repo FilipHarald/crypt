@@ -14,7 +14,7 @@ fn real(e: &str) -> String {
     format!("(NOT {} OR NOT EXISTS(SELECT 1 FROM entries o WHERE (o.a,o.conversation)=({e}.a,{e}.conversation) AND NOT {}))", draft(e), draft("o"))
 }
 /// SQL: the row of a conversation's newest message (`c`: "x.a,x.id"), drafts only when they are all.
-fn newest(c: &str, what: &str) -> String {
+pub(crate) fn newest(c: &str, what: &str) -> String {
     format!("coalesce((SELECT {what} FROM entries e WHERE (e.a,e.conversation)=({c}) AND NOT {} ORDER BY date_ms DESC,id DESC LIMIT 1),(SELECT {what} FROM entries e WHERE (e.a,e.conversation)=({c}) ORDER BY date_ms DESC,id DESC LIMIT 1))", draft("e"))
 }
 pub const INBOXES: &str = "@inboxes";
@@ -170,6 +170,15 @@ pub struct StackHead {
     pub sender_address: Option<String>,
 }
 
+/// What the impostor guard reads of a conversation's newest message: the one its row's facts are
+/// of (newest: not a draft, unless drafts are all it has), and nothing else.
+pub struct NewestMessage {
+    pub id: String,
+    pub from: Person,
+    pub unsubscribe: Option<inbox_api::mail::Unsubscribe>,
+    pub preview: String,
+    pub text: Option<String>,
+}
 pub struct Addresses {
     pub from: Vec<Person>,
     pub first_to: Option<Person>,
@@ -181,7 +190,7 @@ pub struct Addresses {
 }
 /// Whether a program sent a message, from its headers' evidence, its sender and the provider's
 /// category (Header::automated).
-fn automated(db: &rusqlite::Connection, a: &str, entry: &str, from: &Option<String>) -> Result<Option<&'static str>> {
+pub(crate) fn automated(db: &rusqlite::Connection, a: &str, entry: &str, from: &Option<String>) -> Result<Option<&'static str>> {
     let bits: Option<i64> = db.prepare_cached("SELECT bits FROM mail_signals WHERE a=?1 AND entry=?2")?.query_row([a, entry], |r| r.get(0)).optional()?;
     if let Some(b) = bits.map(inbox_source::Signals::from_bits).filter(|s| s.known) {
         if b.list {
@@ -450,6 +459,29 @@ impl Store {
                 headers.truncate(i);
             }
         Ok((title, total, headers, anchor.is_some()))
+    }
+    /// The guard's fields of a conversation's newest message, by the same rule as the row's facts
+    /// (newest): its sender, List-Unsubscribe, preview and stored text.
+    pub fn newest_message(&self, a: &str, c: &str) -> Result<Option<NewestMessage>> {
+        let id: Option<String> = self
+            .db
+            .prepare_cached(&format!("SELECT {}", newest("?1,?2", "e.id")))?
+            .query_row([a, c], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+        let Some(id) = id else { return Ok(None) };
+        let Some((from, preview)) = self
+            .db
+            .prepare_cached("SELECT author,endpoint,coalesce(nullif(preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(entries.a,entries.id)),'') FROM entries WHERE a=?1 AND id=?2")?
+            .query_row([a, &id], |r| Ok((Person { name: r.get(0)?, address: r.get(1)? }, r.get(2)?)))
+            .optional()? else { return Ok(None) };
+        let text: Option<String> = self
+            .db
+            .prepare_cached("SELECT substr(readable,1,65536) FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL ORDER BY mime='text/plain' DESC,id LIMIT 1")?
+            .query_row([a, &id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+        Ok(Some(NewestMessage { unsubscribe: self.unsubscribe(a, &id)?, id, from, preview, text }))
     }
     pub fn message_page(
         &self,

@@ -224,7 +224,7 @@ fn hand_over(socket: &Path) -> bool {
 /// The socket for a profile: in the user's private temporary folder (short enough for a socket
 /// path), named for the profile so separate profiles run separately.
 #[cfg(target_os = "macos")]
-fn socket_path(profile: &Path) -> std::path::PathBuf {
+pub(super) fn socket_path(profile: &Path) -> std::path::PathBuf {
     // FNV-1a: stable across builds, unlike the standard hasher.
     let hash = profile.as_os_str().as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
     std::env::temp_dir().join(format!("{}-{hash:016x}.sock", crate::app::APP_ID))

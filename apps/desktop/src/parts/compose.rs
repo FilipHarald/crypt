@@ -135,6 +135,10 @@ fn keys<S: Host>(f: Field) -> impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'sta
             attach_dialog(s, tx);
             return true;
         }
+        // A snippet being called up (";" and its name): Tab, the arrows and Escape are its.
+        if f == Field::Body && crate::parts::snippets::keys(s, k, tx) {
+            return true;
+        }
         // ⌥⌘F: From's list, the keys on the address it goes from (letters then find another).
         if k.is_command('f') && k.mods.alt && !k.mods.shift {
             if s.composer().draft.as_ref().is_some_and(|d| crate::compose::senders(s.mail().directory(), d, None).len() > 1) {
@@ -333,7 +337,7 @@ pub fn holds(key: &str) -> bool {
 
 /// Whether `key` is one of the composer's text fields (they type their own keys).
 pub fn is_field(key: &str) -> bool {
-    key.starts_with("compose-field-") || key == BODY_KEY || key == "compose-quote" || key == LATER_FIELD
+    key.starts_with("compose-field-") || key == BODY_KEY || key == "compose-quote" || key == LATER_FIELD || key == crate::write::FIELD_KEY
 }
 
 /// The field a letter typed on a composer control belongs in: a token's own field, Cc after
@@ -409,7 +413,7 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, hint: Option<&
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .h(34.0)
+        .h(if theme::frame::touch() { theme::frame::target() } else { 34.0 })
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -438,7 +442,7 @@ fn send_button<S: Host>(k: &Kit) -> El {
         .label("Send")
         .help("Send")
         .shortcut_hint(crate::words::send_key_hint())
-        .h(36.0)
+        .h(if theme::frame::touch() { theme::frame::target() } else { 36.0 })
         .pl(18.0)
         .pr(if theme::frame::touch() { 18.0 } else { 14.0 })
         .gap(10.0)
@@ -469,7 +473,7 @@ fn later_button<S: Host>(k: &Kit, open: bool) -> El {
         .help("Send later")
         .shortcut_hint(crate::words::send_later_key_hint())
         .expanded(open)
-        .h(34.0)
+        .h(if theme::frame::touch() { theme::frame::target() } else { 34.0 })
         .px(10.0)
         .center_y()
         .radius(8.0)
@@ -1142,8 +1146,10 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         .fill(i.page)
         .sticky_bottom(0.0)
         .children((d.engine && c.later_open).then(|| later_row::<S>(k, mail, c)))
+        .children(crate::parts::write::line::<S>(k, mail, c))
+        .children(crate::parts::snippets::offer::<S>(k, mail, c))
         .children(saved_over)
-        .child(row().w_full().gap(6.0).center_y().child(send_button::<S>(k)).children(d.engine.then(|| later_button::<S>(k, c.later_open))).child(button::<S>(k, "compose-discard", "Discard", false, None, Event::DiscardDraft)).children(quote_in_foot).child(el().grow(1.0)).children(saved_word).children(files_folded.then(|| files_line::<S>(k, f.attachments.len()))).child(attach_button::<S>(k)))
+        .child(row().w_full().gap(6.0).center_y().child(send_button::<S>(k)).children(d.engine.then(|| later_button::<S>(k, c.later_open))).child(button::<S>(k, "compose-discard", "Discard", false, None, Event::DiscardDraft)).children(quote_in_foot).children(crate::parts::followup::compose_word::<S>(k, mail, c)).child(el().grow(1.0)).children(saved_word).children(files_folded.then(|| files_line::<S>(k, f.attachments.len()))).child(attach_button::<S>(k)))
         .children(line);
     // The composer's end, below the foot: brought into view while writing at the message's end,
     // so the last line shows above the foot held at the pane's edge.
@@ -1411,7 +1417,7 @@ fn attach_button<S: Host>(k: &Kit) -> El {
         .role("button")
         .label("Attach a file")
         .help(if crate::keys::mac() { "Attach a file (⇧⌘A)" } else { "Attach a file (Ctrl+Shift+A)" })
-        .h(36.0)
+        .h(if theme::frame::touch() { theme::frame::target() } else { 36.0 })
         .px(10.0)
         .gap(6.0)
         .center()
@@ -1540,7 +1546,7 @@ pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: Reade
                 SendState::Unclear => ("Not sure it was sent.".to_owned(), true),
                 SendState::NotFound => ("Not sure it was sent: it isn't in Sent.".to_owned(), true),
                 SendState::Failed(why) => (why.clone(), true),
-                SendState::Scheduled { at_ms } => (crate::words::scheduled_line(&mail.clock().when(*at_ms)), false),
+                SendState::Scheduled { at_ms } => (o.away.as_ref().map_or_else(|| crate::words::scheduled_line(&mail.clock().when(*at_ms)), |a| crate::words::scheduled_from(&a.mac, &mail.clock().when(*at_ms))), false),
                 SendState::Maybe => (crate::words::MAYBE_SENT.to_owned(), true),
                 SendState::Relayed { mac } => (crate::words::sending_from(mac), false),
             };

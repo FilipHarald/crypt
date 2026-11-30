@@ -13,6 +13,8 @@ pub struct ProviderDraft {
     pub thread: Option<String>,
     /// Its References chain (the last is the message it replies to).
     pub refs: Vec<String>,
+    /// The address it was written from (its From), when it says one.
+    pub from: Option<String>,
 }
 impl Store {
     /// The local draft already continuing this provider draft, if any.
@@ -27,15 +29,15 @@ impl Store {
             .optional()?)
     }
     pub fn provider_draft(&self, a: &str, entry: &str) -> Result<ProviderDraft> {
-        let row: Option<(String, String)> = self
+        let row: Option<(String, String, Option<String>)> = self
             .db
             .query_row(
-                "SELECT e.conversation,c.title FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE e.a=?1 AND e.id=?2 AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts')",
+                "SELECT e.conversation,c.title,e.endpoint FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE e.a=?1 AND e.id=?2 AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts')",
                 [a, entry],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let (conversation, title) = row.ok_or(Error::Invalid("not a provider draft"))?;
+        let (conversation, title, from) = row.ok_or(Error::Invalid("not a provider draft"))?;
         let text: Option<String> = self
             .db
             .query_row(
@@ -84,6 +86,7 @@ impl Store {
             fields: Fields { to: addr("to")?, cc: addr("cc")?, bcc, subject, body },
             thread: Some(conversation),
             refs,
+            from: from.map(|f| f.trim().to_string()).filter(|f| !f.is_empty()),
         })
     }
     pub fn link_continuation(&self, id: &str, a: &str, entry: &str) -> Result<()> {

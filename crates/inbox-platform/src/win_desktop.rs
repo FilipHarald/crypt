@@ -132,7 +132,7 @@ pub(crate) fn alert(message: &str, detail: &str) {
     let body = HSTRING::from(dialog_text(message, detail));
     // SAFETY: MessageBoxW is handed valid wide text and a caption, and copies no pointer past the
     // call.
-    let _ = unsafe { MessageBoxW(None, &body, w!("Inbox"), MB_OK | MB_ICONERROR) };
+    let _ = unsafe { MessageBoxW(None, &body, w!("Crypt"), MB_OK | MB_ICONERROR) };
 }
 
 /// A modal question with `buttons` (the first is the default). Returns the index of the one
@@ -158,7 +158,7 @@ pub(crate) fn ask(message: &str, detail: &str, buttons: &[&str]) -> Option<usize
     let text = HSTRING::from(text);
     // SAFETY: MessageBoxW is handed valid wide text and a caption, and copies no pointer past the
     // call.
-    let answer = unsafe { MessageBoxW(None, &text, w!("Inbox"), flags) };
+    let answer = unsafe { MessageBoxW(None, &text, w!("Crypt"), flags) };
     answers.iter().position(|id| *id == answer)
 }
 

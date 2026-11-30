@@ -59,6 +59,11 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, danger: bool, 
         .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
             let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
             if plain && ev.key == rune::Key::Enter && !tx.key_repeat() {
+                // Letters just typed on this control: this Return ends the word, as the first
+                // Space does; the next one presses (style.md "Keys not acted on" 8).
+                if burst::<S>(false)(s, ev, tx) {
+                    return true;
+                }
                 s.account(on_return.clone(), tx);
                 if let Some(key) = focus {
                     tx.focus_when_shown(key, true);
@@ -109,13 +114,6 @@ pub fn state_words(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bo
 }
 
 fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
-    // A send check on its way for this account: the same words here as in the notice and in
-    // Settings.
-    if let Some(c) = accounts.check.as_ref().filter(|c| c.account == a.info.id)
-        && let crate::accounts::CheckStage::Running { words, .. } = &c.stage
-    {
-        return (words.clone(), false);
-    }
     // Google refused the account's client (the engine names why): that, not only "sign in".
     if let Some(t) = &a.trouble
         && let Some(reason) = t.reason
@@ -164,7 +162,7 @@ fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
         SyncState::Syncing { .. } if progress.added == 1 => ("Syncing, 1 message so far".to_owned(), false),
         SyncState::Syncing { .. } if progress.added > 0 => (format!("Syncing, {} messages so far", progress.added), false),
         SyncState::Syncing { .. } => ("Syncing".to_owned(), false),
-        SyncState::Retry { cause: Fault::RateLimited(_), .. } => ("The server asked Inbox to slow down".to_owned(), false),
+        SyncState::Retry { cause: Fault::RateLimited(_), .. } => ("The server asked Crypt to slow down".to_owned(), false),
         // The system says there's no network: offline, without waiting for a sync to fail.
         SyncState::Idle | SyncState::Retry { cause: Fault::Offline, .. } if a.prefetch.path == inbox_api::NetworkPath::Offline || matches!(a.sync, SyncState::Retry { .. }) => match a.pending_changes {
             0 => ("Offline".to_owned(), false),
@@ -324,7 +322,8 @@ fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts, 
                                     let who = who.clone();
                                     move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
                                         let go = ev.key == rune::Key::Enter && !ev.mods.cmd && !tx.key_repeat();
-                                        if go {
+                                        // Letters just typed on it: this Return ends the word; the next renames.
+                                        if go && !burst::<S>(false)(s, ev, tx) {
                                             s.account(Action::StartRename(who.clone()), tx);
                                         }
                                         go
@@ -388,7 +387,7 @@ fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts, 
                 .child(button::<S>(k, "adopt-now", if waiting { "Trying…" } else { "Try again" }, false, false, !waiting, Action::AdoptNow(id.clone())).ml(-12.0))
         }))
         // Sending needs the same permission: no advice about a test message meanwhile.
-        .children(if unticked || confirming { None } else { sending_line::<S>(k, mail, a, accounts) });
+        .children(if unticked || confirming { None } else { sending_line(k, mail, a) });
     let held = accounts.held_remove.as_ref().is_some_and(|(x, _)| *x == id);
     let actions = if held {
         row()
@@ -520,7 +519,7 @@ fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f3
         let used = crate::words::fill("Used by {accounts}", &[("accounts", &using.join(", "))]);
         let short = format!("{}…", app.chars().take(8).collect::<String>());
         // Inbox's own registration (personal accounts) has no ID of the person's to show.
-        let title = if app.is_empty() { "Inbox's Microsoft app registration".to_owned() } else { crate::words::fill("Microsoft app registration {id}", &[("id", &short)]) };
+        let title = if app.is_empty() { "Crypt's Microsoft app registration".to_owned() } else { crate::words::fill("Microsoft app registration {id}", &[("id", &short)]) };
         let words = col().key("client-words").grow(1.0).min_w(0.0).gap(2.0).child(text(title).key("client-name").font(weight(ty::CONTROL, 520.0)).color(i.text).truncate()).child(text(used).key("client-facts").font(ty::META).color(i.muted).wrap().w_full());
         let copied = accounts.copied.as_deref() == Some(app.as_str());
         block = block.child(
@@ -607,60 +606,21 @@ fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f3
     Some(block)
 }
 
-/// Whether this account sends, and switching it on here: one quiet line, and a control only
-/// when it can be switched on in the app.
-fn sending_line<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts) -> Option<El> {
-    use crate::accounts::CheckStage;
+/// Whether this account sends: nothing while it does (sending switches on by itself, the send
+/// check run by the engine), else one quiet line: why its check didn't pass, or what it lacks.
+fn sending_line(k: &Kit, mail: &Mail, a: &Account) -> Option<El> {
     let i = theme::ink(k.dark);
     if a.info.kind == "synthetic" {
         return None;
     }
-    let id = &a.info.id;
-    let dir = mail.directory();
-    let others: Vec<&Account> = dir.accounts.iter().filter(|x| x.info.kind != "synthetic" && x.info.id != *id).collect();
-    let name_of = |aid: &str| dir.account(aid).map_or_else(|| aid.to_owned(), |x| x.info.name.clone());
     let line = |words: String, ink: Color| text(words).key("sending").font(ty::META).color(ink).wrap().grow(1.0).shrink().min_w(0.0);
-    if let Some(c) = accounts.check.as_ref().filter(|c| c.account == *id) {
-        let el = match &c.stage {
-            CheckStage::Confirm => {
-                let words = if c.to == *id { crate::words::CHECK_SELF.to_owned() } else { format!("This sends a test message from {} to {}, another account of yours.", a.info.name, name_of(&c.to)) };
-                let mut list = col().key("send-check").w_full().gap(6.0).pt(4.0).child(row().w_full().child(line(words, i.muted)));
-                // With another account: it, or this account itself (round 9: an account can
-                // check itself).
-                if !others.is_empty() {
-                    let mut pick = row().key("check-to").gap(2.0).center_y().flex_wrap().child(text("To").font(ty::META).color(i.faint).mr(6.0));
-                    for o in &others {
-                        pick = pick.child(button::<S>(k, &format!("check-to-{}", o.info.id), &o.info.name, o.info.id == c.to, false, true, Action::CheckTo(o.info.id.clone())));
-                    }
-                    pick = pick.child(button::<S>(k, "check-to-itself", "Itself", c.to == *id, false, true, Action::CheckTo(id.clone())));
-                    list = list.child(pick);
-                }
-                list.child(row().gap(2.0).ml(-10.0).center_y().child(button::<S>(k, "run-check", "Send the test", true, false, true, Action::RunCheck)).child(button::<S>(k, "cancel-check", "Cancel", false, false, true, Action::CancelCheck)))
-            }
-            CheckStage::Allowing => col().key("send-check").w_full().gap(2.0).pt(2.0).child(row().w_full().child(line("To go on, allow changes for this account in Google.".to_owned(), i.muted))).child(row().ml(-10.0).child(button::<S>(k, "cancel-check", "Cancel", false, false, true, Action::CancelCheck))),
-            CheckStage::Running { words, .. } => row().key("send-check").w_full().pt(2.0).role("status").child(line(words.clone(), i.muted)),
-            CheckStage::Done { ok: true, words } => row().key("send-check").w_full().pt(2.0).role("status").child(line(words.clone(), i.text)),
-            CheckStage::Done { ok: false, words } => col().key("send-check").w_full().gap(2.0).pt(2.0).role("status").child(row().w_full().child(line(words.clone(), k.c.danger.fg))).child(row().ml(-10.0).child(button::<S>(k, "retry-check", "Try again", false, false, true, Action::SwitchOn(id.clone())))),
-        };
-        return Some(el);
+    if a.send_check_failed.is_some() {
+        return Some(row().key("sending").w_full().pt(2.0).role("status").child(line(mail.cant_send(a), k.c.danger.fg)));
     }
     if crate::compose::can_account(a) == crate::compose::Can::Yes {
         return None;
     }
-    if !mail.checks_sending(a) {
-        return Some(row().key("sending").w_full().pt(2.0).child(line("Sending needs this account's outgoing server, which Inbox can't set up yet.".to_owned(), i.faint)));
-    }
-    // One account or several: the check can run (to itself, or to another account).
-    let _ = &others;
-    Some(
-        col()
-            .key("sending")
-            .w_full()
-            .gap(2.0)
-            .pt(2.0)
-            .child(row().w_full().child(line(crate::compose::CANT_SEND.to_owned(), i.muted)))
-            .child(row().ml(-10.0).child(button::<S>(k, "switch-on", "Switch on sending", false, false, !accounts.form.busy(), Action::SwitchOn(id.clone())))),
-    )
+    Some(row().key("sending").w_full().pt(2.0).child(line(mail.cant_send(a), i.faint)))
 }
 
 fn label_row(k: &Kit, key: &str, label: &str, control: El) -> El {
@@ -750,7 +710,7 @@ fn status_words(form: &Form, google_ready: bool, late: bool) -> Option<(String, 
     Some(match form.status {
         Status::Editing if form.kind == Kind::Google && form.step == crate::accounts::Step::Google && !google_ready => (NO_GOOGLE.to_owned(), false),
         // Inbox closed while this address's sign-in waited on the browser (7N5).
-        Status::Editing if form.step == crate::accounts::Step::Address && let Some(a) = form.interrupted.as_deref().filter(|a| a.eq_ignore_ascii_case(form.address.text.trim())) => (crate::words::fill("Inbox closed before signing in as {address} finished. Continue to sign in again.", &[("address", a)]), false),
+        Status::Editing if form.step == crate::accounts::Step::Address && let Some(a) = form.interrupted.as_deref().filter(|a| a.eq_ignore_ascii_case(form.address.text.trim())) => (crate::words::fill("Crypt closed before signing in as {address} finished. Continue to sign in again.", &[("address", a)]), false),
         // What the engine's Discover had to say (couldn't find the server, offline, Bridge).
         Status::Editing => return form.discovery.as_ref().and_then(|d| d.note.clone()).filter(|_| form.step == crate::accounts::Step::Password).map(|n| (n, false)),
         Status::Looking => (format!("Looking up {}…", form.address.text.trim().rsplit('@').next().unwrap_or("the address")), false),
@@ -791,24 +751,24 @@ fn google_sentence(f: Fault, again: bool) -> &'static str {
     match f {
         Fault::AuthRequired if again => "The sign-in didn't go through. Try again with the same Google account.",
         // Refused in the browser, or the wait ran out (the page closed, or Google stopped it).
-        Fault::AuthRequired => "The sign-in didn't finish, so nothing was added. Sign in again; if Google said your organization blocks Inbox, ask whoever runs your account.",
+        Fault::AuthRequired => "The sign-in didn't finish, so nothing was added. Sign in again; if Google said your organization blocks Crypt, ask whoever runs your account.",
         Fault::Offline => "Google can't be reached right now.",
         Fault::Full => "A sign-in is already waiting. Try again in a few minutes.",
         Fault::Invalid if again => "That Google account isn't this one.",
         // With the app's Google settings present (the form checks them first), the engine
         // refusing an add means Google signed in as an account that's already here (5W3).
-        Fault::Invalid => "That Google account is already in Inbox. To add another, choose it in Google's page.",
+        Fault::Invalid => "That Google account is already in Crypt. To add another, choose it in Google's page.",
         Fault::RateLimited(_) => "Google asked to wait a moment. Try again shortly.",
         // Refused in Google's page, or blocked by the person's organisation, as soon as the
         // engine reports it (5W2: it waited five minutes).
         // Nothing ticked in Google's page: nothing can be read (the engine's readDenied).
         Fault::Provider(p) if let Some((words, _)) = crate::words::client_problem(&p.reason) => words,
-        Fault::Provider(p) if p.reason == "readDenied" => "Google's page was left with nothing allowed, so Inbox can't read this mail. Sign in again and allow it.",
+        Fault::Provider(p) if p.reason == "readDenied" => "Google's page was left with nothing allowed, so Crypt can't read this mail. Sign in again and allow it.",
         // An organisation's block (the engine's adminPolicy, round 7): theirs, not the
         // person's refusal (6R2).
-        Fault::Provider(p) if p.reason == "adminPolicy" => "Your organization doesn't let Inbox use this Google account. Ask whoever runs your account.",
-        Fault::Provider(p) if p.reason.contains("denied") || p.reason.contains("Denied") => "Inbox wasn't allowed on Google's page, so nothing was added. Sign in again to add it.",
-        Fault::Provider(p) if p.reason.contains("policy") || p.reason.contains("Policy") || p.reason.contains("org") => "Your organization doesn't let Inbox use this Google account. Ask whoever runs your account.",
+        Fault::Provider(p) if p.reason == "adminPolicy" => "Your organization doesn't let Crypt use this Google account. Ask whoever runs your account.",
+        Fault::Provider(p) if p.reason.contains("denied") || p.reason.contains("Denied") => "Crypt wasn't allowed on Google's page, so nothing was added. Sign in again to add it.",
+        Fault::Provider(p) if p.reason.contains("policy") || p.reason.contains("Policy") || p.reason.contains("org") => "Your organization doesn't let Crypt use this Google account. Ask whoever runs your account.",
         other => sentence(other),
     }
 }
@@ -980,7 +940,7 @@ fn other_step<S: Host>(k: &Kit, accounts: &Accounts, signed: &str, typed: &str) 
             crate::words::fill("Sign in again as {typed}, choosing it if Google's page asks which account.", &[("typed", typed)])
         } else if accounts.other_here {
             // Already here: nothing to keep (7R4).
-            crate::words::fill("{signed} is already in Inbox. Sign in again as {typed}, choosing it on Google's page.", &[("signed", signed), ("typed", typed)])
+            crate::words::fill("{signed} is already in Crypt. Sign in again as {typed}, choosing it on Google's page.", &[("signed", signed), ("typed", typed)])
         } else {
             crate::words::fill("Nothing is added yet. Keep {signed} instead, or sign in again as {typed}.", &[("signed", signed), ("typed", typed)])
         }).font(ty::UI).color(i.muted).wrap().w_full())
@@ -1526,7 +1486,7 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let mut body = if f.modify.is_some() {
         body.child(
             row().key("modify-line").w_full().px(24.0).pt(10.0).pb(10.0).child(
-                text("Google asks you to allow Inbox to change your mail: archive, delete, star, label, mark it read and send.").font(ty::UI).color(i.muted).wrap().w_full(),
+                text("Google asks you to allow Crypt to change your mail: archive, delete, star, label, mark it read and send.").font(ty::UI).color(i.muted).wrap().w_full(),
             ),
         )
     } else if f.reauth.is_none() && client_problem {
@@ -1537,7 +1497,7 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         let address = f.address.text.trim().to_owned();
         body.child(address_line::<S>(k, f)).child(
             row().key("google-line").w_full().px(24.0).pb(6.0).child(
-                text(format!("{provider} will ask you to sign in as {address} and to let Inbox read and organize your mail. Then you'll come back here.")).font(ty::UI).color(i.muted).wrap().w_full(),
+                text(format!("{provider} will ask you to sign in as {address} and to let Crypt read and organize your mail. Then you'll come back here.")).font(ty::UI).color(i.muted).wrap().w_full(),
             ),
         )
     } else {
@@ -1591,6 +1551,10 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
                     .on_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
                         let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
                         if plain && ev.key == rune::Key::Enter {
+                            // Letters just typed on it: this Return ends the word; the next signs in.
+                            if burst::<S>(false)(s, ev, tx) {
+                                return true;
+                            }
                             s.account(Action::SignIn, tx);
                             return true;
                         }

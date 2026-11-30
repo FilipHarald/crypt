@@ -34,6 +34,8 @@ pub const ACCOUNT: &str = "work";
 pub const ME: &str = "alpha@inbox-fixture.invalid";
 /// How often a server that fetches asks Gmail (the engine takes down to 100 ms).
 const POLL: Duration = Duration::from_millis(500);
+/// Each startup check has its own deadline, including on a loaded host.
+const START: Duration = Duration::from_secs(60);
 /// The service's own limits for stopping.
 const STOP: Duration = Duration::from_secs(10);
 const LET_GO: Duration = Duration::from_secs(2);
@@ -514,9 +516,29 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// A child spawned during sign-in can keep the writer's flock until exec.
+    async fn wait_for_writer(&self) {
+        let free = until(START, || match inbox_store::hold_owner(&self.dir) {
+            Ok(lock) => {
+                // A child could also inherit the probe's file, so release its flock explicitly.
+                lock.unlock().expect("unlock fixture writer probe");
+                true
+            }
+            Err(inbox_store::Error::Busy) => false,
+            Err(error) => panic!("probing {}'s writer: {error}", self.name),
+        })
+        .await;
+        assert!(
+            free.is_some(),
+            "{}'s profile still has a writer at service start",
+            self.name
+        );
+    }
+
     /// As service::run starts: the mesh's core, the engine with it as its peers, the guard, the
     /// loopback listener, then the mesh.
     pub async fn start(self) -> Server {
+        self.wait_for_writer().await;
         let handle = tokio::runtime::Handle::current();
         let place = Place::Lab(Lab {
             port: self.lab_port,
@@ -566,7 +588,7 @@ impl Spec {
             closing,
         ));
         let mesh = Mesh::start(&served, &places);
-        Server {
+        let server = Server {
             spec: self,
             served,
             mesh: Some(mesh),
@@ -574,7 +596,16 @@ impl Spec {
             port,
             secret,
             http: reqwest::Client::new(),
-        }
+        };
+        let reply = tokio::time::timeout(START, server.command(Command::Directory))
+            .await
+            .unwrap_or_else(|_| panic!("{}: startup Directory timed out", server.name()));
+        assert!(
+            matches!(reply, Ok(Answer::Directory(_))),
+            "{} startup Directory: {reply:?}",
+            server.name()
+        );
+        server
     }
 }
 

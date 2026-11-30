@@ -68,6 +68,17 @@ impl Store {
             Err(e) => Err(e),
         }
     }
+    /// Whether this draft has gone out: a submission holds it and is waiting to go, on its way,
+    /// sent, relayed, or refused as sent elsewhere or maybe sent (its draft not put back); or the
+    /// account no longer has it a draft (draft_remote says it was sent elsewhere). A send taken
+    /// back, or refused with its draft put back, is not: its draft is in Drafts again.
+    pub fn draft_gone_out(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM submission WHERE (state IN ('held','scheduled','submitting','uncertain','unconfirmed','accepted','relayed') OR (state='rejected' AND instr(coalesce(failure,''),'SentElsewhere')>0)) AND json_extract(draft,'$.id')=?1) OR EXISTS(SELECT 1 FROM draft_remote WHERE id=?1 AND state='sent')",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
     /// The revision in the JSON and the SQL compare-and-set are always the same. A newer
     /// local version wins, including attachments added on this server.
     pub fn put_carried_draft(&self, d: &inbox_mail::Draft) -> Result<inbox_mail::Draft> {

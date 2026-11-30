@@ -3,6 +3,7 @@
 
 pub mod aside;
 pub mod places;
+pub mod splits;
 pub mod zen;
 
 use rune::{Cx, El, Titlebar, Tx, col};
@@ -72,14 +73,17 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     commands::command_menu::<App>(&k, mail, &s.query, &mut layer);
     // With no account the add steps are the page itself (places::welcome), not a sheet over it.
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
-        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer);
+        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer, &s.agents);
     }
     settings::delete_label_dialog::<App>(&k, mail, chrome.height, &mut layer);
+    // Quick Look where the system has no panel (preview.rs).
+    layer.extend(crate::parts::preview::layer(s, &k));
+    crate::parts::shortcuts::sheet::<App>(&k, mail, chrome.height, &mut layer);
     // A notice centres in the pane it's about, not across the rule between them (appearance
     // 62): a draft's or a sent message's over the conversation, the rest over the list.
     // Rows being dragged: their badge follows the pointer, over everything.
     layer.extend(crate::parts::list::drag_badge(&k, mail));
-    layer.extend(notice::notice::<App>(&k, mail, &s.accounts, s.notice_timer.as_ref().map(|(_, t)| t), notice_region(s, chrome.width)));
+    layer.extend(notice::notice::<App>(&k, mail, s.notice_timer.as_ref().map(|(_, t)| t), notice_region(s, chrome.width)));
     // The mail couldn't be opened at all: say why where the list would be.
     let body = match s.fault.filter(|_| !mail.ready()) {
         Some(f) => fault_view(dark, f, s.profile_path(), s.profile_is_test()),
@@ -148,8 +152,8 @@ fn fault_view(dark: bool, f: inbox_api::Fault, path: &std::path::Path, test_run:
         None => {
             let (what, todo) = match f {
                 // What's wrong with the folder is for the Mac it's on to say.
-                Fault::Invalid if cfg!(target_arch = "wasm32") => (concat!("The mail on ", mac!(), " couldn't be opened."), "Open Inbox there to see why."),
-                Fault::Busy => ("This mail is open in another copy of Inbox.", "Quit the other copy, then open this one again."),
+                Fault::Invalid if cfg!(target_arch = "wasm32") => (concat!("The mail on ", mac!(), " couldn't be opened."), "Open Crypt there to see why."),
+                Fault::Busy => ("This mail is open in another copy of Crypt.", "Quit the other copy, then open this one again."),
                 // The Mac shows this in its own window at launch and ends there (native/mod.rs);
                 // this line is for where that window isn't shown first. One wording for both.
                 Fault::Invalid if matches!(check, inbox_api::ProfileCheck::NewerVersion { .. }) => (w::NEWER_VERSION, w::NEWER_VERSION_DETAIL),
@@ -157,15 +161,15 @@ fn fault_view(dark: bool, f: inbox_api::Fault, path: &std::path::Path, test_run:
                 // on a test run: the engine opens only mail marked as a test profile there
                 // (worker.rs, the profile's fixture mark), so this is mail from a real Inbox.
                 Fault::Invalid if test_run && matches!(check, inbox_api::ProfileCheck::Ready { .. }) => (w::REAL_AS_TEST, w::REAL_AS_TEST_DETAIL),
-                Fault::Invalid if check == inbox_api::ProfileCheck::Unreadable => ("The folder below isn't mail Inbox made, so it wasn't opened or changed.", "Move it somewhere else, then open Inbox again to start fresh."),
-                Fault::Invalid => ("The folder below isn't mail Inbox made, so it can't be opened.", "Move it somewhere else, then open Inbox again to start fresh."),
+                Fault::Invalid if check == inbox_api::ProfileCheck::Unreadable => ("The folder below isn't mail Crypt made, so it wasn't opened or changed.", "Move it somewhere else, then open Crypt again to start fresh."),
+                Fault::Invalid => ("The folder below isn't mail Crypt made, so it can't be opened.", "Move it somewhere else, then open Crypt again to start fresh."),
                 // Damage seen on the way in: the engine marked the store to be checked (its
                 // check-on-open marker), and the next open repairs it.
-                Fault::Storage if path.join("check-on-open").exists() => (concat!("Inbox found a problem with the mail on ", mac!(), "."), concat!("Quit and reopen Inbox", mac!(there), " to repair it.")),
+                Fault::Storage if path.join("check-on-open").exists() => (concat!("Crypt found a problem with the mail on ", mac!(), "."), concat!("Quit and reopen Crypt", mac!(there), " to repair it.")),
                 // Not the disk, the folder or the file (`cannot` ruled those out).
-                Fault::Storage => (concat!("The mail on ", mac!(), " couldn't be opened."), concat!("Quit Inbox", mac!(on), " and open it again.")),
+                Fault::Storage => (concat!("The mail on ", mac!(), " couldn't be opened."), concat!("Quit Crypt", mac!(on), " and open it again.")),
                 Fault::Credentials => (w::CREDENTIALS_UNAVAILABLE_TITLE, w::CREDENTIALS_UNAVAILABLE_DETAIL),
-                _ => ("Inbox couldn't start.", concat!("Quit Inbox", mac!(on), " and open it again.")),
+                _ => ("Crypt couldn't start.", concat!("Quit Crypt", mac!(on), " and open it again.")),
             };
             (what.into(), todo.into())
         }

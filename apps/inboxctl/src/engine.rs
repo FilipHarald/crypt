@@ -51,6 +51,10 @@ pub fn handles(c: &[&str]) -> bool {
                     | "repair-dismiss"
                     | "new-mail"
                     | "unsubscribe"
+                    | "senders"
+                    | "sender"
+                    | "screener"
+                    | "screened"
                     | "scale-measure"
                     | "images"
                     | "attachment"
@@ -729,13 +733,13 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             let mut it = args.iter().copied();
             while let Some(k) = it.next() {
                 match k {
-                    "--fixture" | "--read-only" | "--fixture-secret-file" => {
+                    "--fixture" | "--read-only" | "--fixture-secret-file" | "--smtp-starttls" => {
                         if !flags.insert(k) {
                             return Err("duplicate flag".into());
                         }
                     }
                     "--name" | "--host" | "--port" | "--tls" | "--user" | "--test-ca"
-                    | "--address" | "--identity-name" => {
+                    | "--address" | "--identity-name" | "--smtp" => {
                         let v = it
                             .next()
                             .filter(|v| {
@@ -773,6 +777,9 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                     .map(|s| Path::new(s).canonicalize())
                     .transpose()?,
                 fixture_secret_file: file,
+                smtp: opts.get("--smtp").and_then(|v| v.rsplit_once(':')).and_then(|(host, port)| {
+                    Some(e::SmtpServer { host: host.into(), port: port.parse().ok()?, tls: if flags.contains("--smtp-starttls") { e::Tls::Starttls } else { e::Tls::Implicit } })
+                }),
                 password: super::imap::password()?,
             };
             let identity = if opts.contains_key("--address") || opts.contains_key("--identity-name")
@@ -1822,7 +1829,8 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             let how = match *how {
                 "one-click" => e::UnsubscribeHow::OneClick,
                 "mail" => e::UnsubscribeHow::Mail,
-                _ => return Err("unsubscribe ACCOUNT THREAD MESSAGE one-click|mail".into()),
+                "agent" => e::UnsubscribeHow::Agent,
+                _ => return Err("unsubscribe ACCOUNT THREAD MESSAGE one-click|mail|agent".into()),
             };
             let r = cl.ask(e::Command::Unsubscribe { key: e::Key::new(*account, *thread), message: message.to_string(), how });
             match r {
@@ -1830,6 +1838,49 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                 Ok(other) => println!("unsubscribe={other:?}"),
                 Err(err) => println!("unsubscribe refused={err:?}"),
             }
+        }
+        // Cleanup's groups, the most first, and how long the store took.
+        ["senders"] => {
+            let started = std::time::Instant::now();
+            match cl.ask(e::Command::SenderGroups)? {
+                e::Answer::SenderGroups(groups) => {
+                    for g in &groups {
+                        println!("{} {} conversations={} unread={} unsubscribe={} name={:?}", g.account, g.sender, g.conversations.len(), g.unread, g.unsubscribe.is_some(), g.name);
+                    }
+                    println!("groups={} ms={}", groups.len(), started.elapsed().as_millis());
+                }
+                other => println!("senders={other:?}"),
+            }
+        }
+        // The screener: on or off, and what it holds.
+        ["screener", on] => {
+            let on = match *on {
+                "on" => true,
+                "off" => false,
+                _ => return Err("screener on|off".into()),
+            };
+            cl.ask(e::Command::Screener { on })?;
+            println!("screener={}", if on { "on" } else { "off" });
+        }
+        ["screened"] => match cl.ask(e::Command::ScreenedSenders)? {
+            e::Answer::Screened { on, senders } => {
+                for g in &senders {
+                    println!("{} {} conversations={} name={:?}", g.account, g.sender, g.conversations.len(), g.name);
+                }
+                println!("screener={} senders={}", if on { "on" } else { "off" }, senders.len());
+            }
+            other => println!("screened={other:?}"),
+        },
+        ["sender", account, sender, choice] => {
+            let choice = match *choice {
+                "keep" => Some(e::SenderChoiceKind::Keep),
+                "yes" => Some(e::SenderChoiceKind::Yes),
+                "no" => Some(e::SenderChoiceKind::No),
+                "none" => None,
+                _ => return Err("sender ACCOUNT ADDRESS keep|yes|no|none".into()),
+            };
+            cl.ask(e::Command::SenderChoice { account: account.to_string(), sender: sender.to_string(), choice })?;
+            println!("sender={sender} choice={choice:?}");
         }
         ["images", rest @ ..] => {
             let c = match rest {

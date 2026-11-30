@@ -57,13 +57,13 @@ pub struct ProviderFailure {
 impl ProviderFailure {
     pub fn sentence(&self) -> &'static str {
         match self.kind {
-            FailureKind::RateLimited => "The provider asked Inbox to slow down.",
+            FailureKind::RateLimited => "The provider asked Crypt to slow down.",
             FailureKind::Permission => "The provider denied permission for this mail request.",
             FailureKind::NotFound => "The requested mail is no longer available.",
             FailureKind::InvalidRequest => "The provider rejected a mail request as invalid.",
             FailureKind::Unavailable => "The mail provider is temporarily unavailable.",
             FailureKind::Refused => "The mail provider refused this request.",
-            FailureKind::InvalidResponse => "Inbox could not interpret the mail response.",
+            FailureKind::InvalidResponse => "Crypt could not interpret the mail response.",
             FailureKind::Limit => "The message exceeds the reader's size or nesting limit.",
         }
     }

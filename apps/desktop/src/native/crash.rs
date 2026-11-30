@@ -48,9 +48,9 @@ pub fn install(version: String) {
             let draft = if kept { "" } else { " The message you were writing couldn't be saved." };
             let detail = format!("Your mail is safe.{draft} {report}");
             #[cfg(target_os = "macos")]
-            inbox_mac::alert("Inbox ran into a problem and has to close.", &detail);
+            inbox_mac::alert("Crypt ran into a problem and has to close.", &detail);
             #[cfg(not(target_os = "macos"))]
-            inbox_platform::alert("Inbox ran into a problem and has to close.", &detail);
+            inbox_platform::alert("Crypt ran into a problem and has to close.", &detail);
         }
     }));
 }
@@ -89,7 +89,7 @@ fn caught_report(version: &str, thread: &str, place: &str, what: &str) {
             return;
         }
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let _written = writeln!(f, "Inbox {version}: caught on thread {thread} at {place}, the app went on:\n{what}\n\n{backtrace}\n");
+        let _written = writeln!(f, "Crypt {version}: caught on thread {thread} at {place}, the app went on:\n{what}\n\n{backtrace}\n");
     }
 }
 
@@ -116,9 +116,9 @@ fn write(version: &str, thread: &str, place: &str, what: &str) -> (Option<PathBu
         let os = inbox_platform::os_version();
         // A full disk: a report that couldn't be written whole isn't offered as one.
         #[cfg(target_os = "macos")]
-        let written = writeln!(f, "Inbox {version}, macOS {os}\n\nPanicked on thread {thread} at {place}:\n{what}\n\n{backtrace}").and_then(|()| f.sync_all());
+        let written = writeln!(f, "Crypt {version}, macOS {os}\n\nPanicked on thread {thread} at {place}:\n{what}\n\n{backtrace}").and_then(|()| f.sync_all());
         #[cfg(not(target_os = "macos"))]
-        let written = writeln!(f, "Inbox {version}, {os}\n\nPanicked on thread {thread} at {place}:\n{what}\n\n{backtrace}").and_then(|()| f.sync_all());
+        let written = writeln!(f, "Crypt {version}, {os}\n\nPanicked on thread {thread} at {place}:\n{what}\n\n{backtrace}").and_then(|()| f.sync_all());
         if written.is_err() {
             let _removed = std::fs::remove_file(&path);
             *report = None;

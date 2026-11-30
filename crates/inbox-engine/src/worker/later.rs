@@ -16,23 +16,47 @@ impl Worker {
         if until_ms <= submission::now() {
             return Err(Fault::Invalid);
         }
-        match self.snooze_label(&key.account)? {
-            Some(label) => {
-                let r = self.snooze_now(&key, until_ms, &label);
-                self.reply(id, r);
-            }
-            None => {
-                // Gmail: the label made first (IMAP needs the folder to exist on the server).
-                if self.google_config(&key.account)?.is_none() {
-                    return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "snoozeFolderMissing")));
-                }
-                let first = !self.snooze_waiting.contains_key(&key.account);
-                self.snooze_waiting.entry(key.account.clone()).or_default().push((id, key.clone(), until_ms));
-                if first {
-                    self.label_command(LABEL_FOR_SNOOZE, key.account.clone(), labels::LabelJob::Create { name: SNOOZE_LABEL.into() })?;
-                }
+        let a = &key.account;
+        let label = self.snooze_label(a)?;
+        let imap_writes = self.store.policy_enabled(a)?;
+        if let Some(label) = &label
+            && (!imap_writes || self.store.write_rights(a)?.folders.contains(label))
+        {
+            let r = self.snooze_now(&key, until_ms, label);
+            self.reply(id, r);
+            return Ok(());
+        }
+        if !self.snooze_waiting.contains_key(a) {
+            if imap_writes {
+                self.prepare_imap_snooze(a, label.is_none())?;
+            } else if self.google_config(a)?.is_some() {
+                self.label_command(LABEL_FOR_SNOOZE, a.clone(), labels::LabelJob::Create { name: SNOOZE_LABEL.into() })?;
+            } else {
+                return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "snoozeFolderMissing")));
             }
         }
+        self.snooze_waiting.entry(a.clone()).or_default().push((id, key, until_ms));
+        Ok(())
+    }
+    fn prepare_imap_snooze(&mut self, a: &str, create: bool) -> Result<()> {
+        let google::Remote::Imap(c, fixture) = self.remote(a)? else { return Err(Fault::Invalid) };
+        let epoch = self.accounts.get(a).ok_or(Fault::Stale)?.epoch;
+        let a = a.to_owned();
+        let dir = self.dir.clone();
+        self.jobs.spawn(async move {
+            let result = async {
+                let mut src = connect(c, dir, fixture, vec![], false).await?;
+                let catalog = if create {
+                    src.ensure_snooze_folder().await?;
+                    Some(src.discover().await?)
+                } else {
+                    None
+                };
+                // SELECT learns the actual rights, including folders added after setup.
+                Ok((catalog, src.writable_folders().await?))
+            }.await;
+            Done::ImapSnoozeFolder { a, epoch, result }
+        });
         Ok(())
     }
     fn snooze_now(&mut self, key: &Key, until_ms: i64, label: &str) -> Result<Answer> {
@@ -67,11 +91,17 @@ impl Worker {
     /// Back to the inbox: the label off, Inbox on, unread (when its time came), at the top.
     fn return_snoozed(&mut self, z: &inbox_store::later::Snooze, unread: bool) -> Result<()> {
         let now = submission::now();
-        let inbox = self.store.catalog()?.boxes.into_iter().find(|b| b.account == z.a && b.role == "inbox").map(|b| b.id);
+        let catalog = self.store.catalog()?;
+        let imap = catalog.accounts.iter().any(|a| a.id == z.a && a.kind == "imap");
+        let inbox = catalog.boxes.into_iter().find(|b| b.account == z.a && b.role == "inbox").map(|b| b.id);
         let ids = self.store.scoped_targets(&z.label, &z.a, &z.conversation)?;
         if let Some(inbox) = inbox.filter(|_| !ids.is_empty()) {
-            self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Label { collection: inbox, apply: true }, now)?;
-            self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Label { collection: z.label.clone(), apply: false }, now)?;
+            if imap {
+                self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Move { collection: inbox }, now)?;
+            } else {
+                self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Label { collection: inbox, apply: true }, now)?;
+                self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Label { collection: z.label.clone(), apply: false }, now)?;
+            }
             if unread {
                 self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Read(false), now)?;
             }
@@ -112,7 +142,7 @@ impl Worker {
     pub(super) fn next_later(&self) -> Option<i64> {
         let a = self.store.next_snooze().ok().flatten();
         let b = self.store.next_scheduled().ok().flatten();
-        a.into_iter().chain(b).min()
+        a.into_iter().chain(b).chain(self.next_followup()).chain(self.next_quiet()).min()
     }
     /// What is due now: scheduled messages into the ordinary send (sent at once: due now), snoozes
     /// back to the inbox, snoozes moved back elsewhere forgotten. Each at most once.
@@ -142,6 +172,10 @@ impl Worker {
                 n += 1;
             }
         }
+        // Follow-ups whose time came with no reply (worker/followup.rs).
+        n += self.followup_tick(now)?;
+        // New mail a mute or a block takes (worker/quiet.rs).
+        n += self.quiet_tick(now)?;
         if n > 0 {
             self.changed(vec![], vec![], true, true, true, false)?;
         }

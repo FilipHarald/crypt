@@ -36,8 +36,6 @@ pub enum Pending {
     Compose(crate::compose::Ask),
     /// An account's new name.
     Rename,
-    /// The delivery check that switches sending on.
-    Check,
     /// The app's Mac side: the inbox watch for notifications, a check for new mail after a wake.
     Native,
     /// A server draft continued as the app's own (ContinueDraft): its conversation, opened if
@@ -62,6 +60,20 @@ pub enum Pending {
     OpenCode,
     /// Settings › OpenCode's status: a local read, so a headless run waits for it.
     OpenCodeStatus,
+    /// Remind me if no reply set or let go (FollowUp, Unfollow); then the list again.
+    FollowUp,
+    /// The engine's follow-ups (FollowUps): a local read.
+    FollowUps,
+    /// A mute or a block set or let go (Mute, Block); then the lists again.
+    Quiet,
+    /// Muted conversations and blocked senders (Quiet): a local read.
+    QuietList,
+    /// Draft with OpenCode: the words for the open draft (write.rs).
+    Write,
+    /// Reply chips for the open conversation's newest message (mail/chips.rs).
+    Chips,
+    /// Autopilot rules: kept, run and dry-run on this Mac (mail/rules.rs).
+    Rule(crate::mail::rules::Ask),
 }
 
 impl Pending {
@@ -72,9 +84,14 @@ impl Pending {
             Pending::Mail(r) if let Req::Hydrate { key, .. } = &**r => !remote(key),
             // A file fetched for the person is the network's; a quiet look-up is the cache's.
             Pending::Mail(r) if let Req::Attachment(a) = &**r => a.want == crate::mail::files::Want::Peek,
+            // A written answer is the network's; the mail's own answer is a local read.
+            Pending::Mail(r) if let Req::Know(k) = &**r => k.is_read(),
             Pending::Mail(_) => true,
             Pending::Compose(a) => a.local(),
             Pending::OpenCodeStatus => true,
+            Pending::FollowUps => true,
+            Pending::QuietList => true,
+            Pending::Rule(a) => a.local(),
             _ => false,
         }
     }
@@ -135,6 +152,16 @@ pub fn command(req: &Req) -> Command {
         }
         Req::AllowImages { sender, account } => Command::AllowImages { sender, account, added_ms: None },
         Req::ForbidImages { sender } => Command::ForbidImages(sender),
+        Req::Know(k) => Command::Know(k),
+        Req::SplitCount { text, scope, .. } => Command::SearchMail { text, scope, limit: 1, after: None },
+        Req::Files(a) => match a.source {
+            crate::mail::browse::Source::Search { text, scope } => Command::Files { text, scope, conversation: None, after: a.after, limit: a.limit },
+            crate::mail::browse::Source::Conversation(key) => Command::Files { text: String::new(), scope: String::new(), conversation: Some(key), after: a.after, limit: a.limit },
+        },
+        Req::SenderGroups => Command::SenderGroups,
+        Req::SenderChoice { account, sender, choice } => Command::SenderChoice { account, sender, choice },
+        Req::ScreenedSenders => Command::ScreenedSenders,
+        Req::Screener { on } => Command::Screener { on },
     }
 }
 

@@ -1,7 +1,10 @@
 //! Settings and CLI run the same bounded flow on the existing exclusive writer.
 use super::*;
 async fn step(send: &mpsc::Sender<Push>, make: impl Fn() -> Command) -> Result<Answer> {
-    let end = tokio::time::Instant::now() + Duration::from_secs(120);
+    step_for(send, make, Duration::from_secs(120)).await
+}
+async fn step_for(send: &mpsc::Sender<Push>, make: impl Fn() -> Command, limit: Duration) -> Result<Answer> {
+    let end = tokio::time::Instant::now() + limit;
     loop {
         let (tx, rx) = oneshot::channel();
         send.send(Push::CheckStep {
@@ -44,7 +47,7 @@ pub(super) async fn run(
         }
     };
     phase(None, "starting");
-    let Answer::Submission(mut s) = step(&send, || Command::BeginSendCheck {
+    let Answer::Submission(s) = step(&send, || Command::BeginSendCheck {
         from: from.clone(),
         to: to.clone(),
         reply,
@@ -53,6 +56,30 @@ pub(super) async fn run(
     else {
         return Err(Fault::Invalid);
     };
+    through(from, to, s, false, &send, &phase).await
+}
+/// The check Inbox runs by itself once an account can send (sending.rs): to the account's own
+/// address, with no hold, said to nobody as it goes.
+pub(super) async fn run_auto(a: String, send: mpsc::Sender<Push>) -> Result<Answer> {
+    let (tx, rx) = oneshot::channel();
+    send.send(Push::AutoCheck { account: a.clone(), reply: tx }).await.map_err(|_| Fault::Closed)?;
+    let Answer::Submission(s) = rx.await.map_err(|_| Fault::Closed)?? else {
+        return Err(Fault::Invalid);
+    };
+    through(a.clone(), a, s, true, &send, &|_, _| {}).await
+}
+/// From the check's message frozen to its end: sent, then found in the sender's Sent and the
+/// recipient's Inbox by Message-ID. `quiet`: a sync that can't be had at once (the account's first
+/// download under way) doesn't fail it; the lookups are the provider's own either way.
+async fn through(
+    from: String,
+    to: String,
+    mut s: inbox_store::submission::Outgoing,
+    quiet: bool,
+    send: &mpsc::Sender<Push>,
+    phase: &(dyn Fn(Option<i64>, &str) + Sync),
+) -> Result<Answer> {
+    let send = send.clone();
     let op = s.id;
     phase(Some(op), "held");
     tokio::time::sleep(Duration::from_millis(
@@ -80,11 +107,13 @@ pub(super) async fn run(
     }
     phase(Some(op), "syncing");
     for a in [&from, &to] {
-        step(&send, || Command::SyncPages {
-            account: a.clone(),
-            max_pages: 1,
-        })
-        .await?;
+        let synced = step_for(&send, || Command::SyncPages { account: a.clone(), max_pages: 1 }, Duration::from_secs(if quiet { 10 } else { 120 })).await;
+        if !quiet {
+            synced?;
+        }
+        if from == to {
+            break;
+        }
     }
     phase(Some(op), "checking");
     for wait in [0, 1, 2, 4, 8, 15] {

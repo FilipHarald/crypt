@@ -2590,6 +2590,7 @@ dependencies = [
  "source-imap",
  "tempfile",
  "tokio",
+ "url",
  "zeroize",
 ]
 
@@ -2606,6 +2607,7 @@ dependencies = [
 name = "inbox-engine"
 version = "0.1.0"
 dependencies = [
+ "idna",
  "inbox-api",
  "inbox-core",
  "inbox-domain",
@@ -2716,6 +2718,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "inbox-api",
+ "inbox-core",
  "inbox-domain",
  "inbox-engine",
  "inbox-mesh",
@@ -2783,6 +2786,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

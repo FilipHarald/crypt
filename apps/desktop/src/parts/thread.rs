@@ -19,6 +19,7 @@
 use std::rc::Rc;
 
 use inbox_api::{ContentState, Fault, Key, ReaderMessage, Summary, TextState};
+use inbox_core::time::LocalClock;
 use crate::words as w;
 use inbox_html_rune::{HtmlViewEvent, HtmlViewState, ViewMut, ViewRef, html_body_view};
 use rune::{El, Icon, Link, LinkPaint, Span, TextStyle, Tx, col, el, icon, rich, row, text};
@@ -331,7 +332,7 @@ pub(crate) fn kind(mime: &str, name: &str) -> (String, &'static Icon) {
         // A calendar file listed as a file is one only attached (an invitation shows as its block).
         "text/calendar" | "application/ics" => Some("Calendar file"),
         // Outlook's wrapper (winmail.dat): said plainly, never as noise ("DAT").
-        _ if crate::mail::files::outlook_wrapper(name, &m) => Some("Outlook attachment Inbox can't open"),
+        _ if crate::mail::files::outlook_wrapper(name, &m) => Some("Outlook attachment Crypt can't open"),
         "application/zip" | "application/x-zip-compressed" => Some("ZIP archive"),
         _ if m.contains("wordprocessingml") || m == "application/msword" => Some("Word document"),
         _ if m.contains("spreadsheetml") || m == "application/vnd.ms-excel" => Some("Spreadsheet"),
@@ -635,8 +636,11 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
 /// An invitation's time as facts: "Sat 28 Nov, 9:00–10:00", a whole day, or a start.
 fn when_text(mail: &Mail, (start_ms, end_ms, all_day): (Option<i64>, Option<i64>, bool), (start, end): (&str, &str)) -> String {
     let c = mail.clock();
+    // A whole day is kept as UTC midnight: read it in UTC, as the invitation's own line does,
+    // or a zone west of UTC shows the day before.
+    let utc = LocalClock::new(c.now_ms, 0);
     match (start_ms, end_ms) {
-        (Some(d), _) if all_day => c.long_date(d),
+        (Some(d), _) if all_day => utc.long_date(d),
         (Some(s), Some(t)) if c.start_of_day(s) == c.start_of_day(t) => c.span(s, t),
         (Some(s), Some(t)) => format!("{} – {}", c.full_date(s), c.full_date(t)),
         (Some(s), None) => c.full_date(s),
@@ -686,7 +690,7 @@ thread_local! {
     static FILE_RECTS: std::cell::RefCell<std::collections::HashMap<String, [f32; 4]>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-fn note_file_rect(part: &str, r: [f32; 4]) {
+pub(crate) fn note_file_rect(part: &str, r: [f32; 4]) {
     FILE_RECTS.with_borrow_mut(|m| {
         if m.len() > 256 && !m.contains_key(part) {
             m.clear();
@@ -1211,7 +1215,7 @@ fn not_here<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: R
         // The composing agent's one wording for the state (words::not_downloaded).
         _ if mail.server_unreachable(&key.account) => crate::words::not_downloaded(false, true, mail.directory().account(&key.account).map_or("the server", crate::words::server_of)),
         _ if trouble == Some(crate::mail::Trouble::Server) => "This account can't sync right now; it downloads when it can.".to_owned(),
-        _ if trouble == Some(crate::mail::Trouble::Paused) => "The server asked Inbox to wait; it downloads when it can.".to_owned(),
+        _ if trouble == Some(crate::mail::Trouble::Paused) => "The server asked Crypt to wait; it downloads when it can.".to_owned(),
         _ if offline => crate::words::not_downloaded(true, false, ""),
         None => "Not downloaded yet.".to_owned(),
         // Tried and refused (the engine couldn't ask for it): the start, and that it failed.
@@ -1854,8 +1858,11 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     let images = images_line::<S>(k, mail, html, &h.id);
     let (images_beside, images_under) = if narrow { (None, images) } else { (images, None) };
     second = second.children(images_beside);
+    // "1 tracker blocked" where its HTML carries any (parts/glance.rs).
+    second = second.children(crate::parts::glance::trackers_mark(k, mail, &h.id));
     // A list's mail says how to leave it: a quiet link, asked to confirm.
     // "Unsubscribed" only once the engine said it was done; while it goes, it says so.
+    let mut still = None;
     if !is_me(mail, m) && let Some(way) = mail.unsubscribe_of(&h.id) {
         let i = theme::ink(k.dark);
         // A finished unsubscribe the engine remembers says when (across relaunches).
@@ -1864,34 +1871,39 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
                 Some(t) => format!("Unsubscribed on {}", mail.clock().long_date(t)),
                 None => "Unsubscribed".to_owned(),
             }),
+            Some(crate::mail::UnsubState::Sending) if matches!(way, crate::mail::UnsubWay::Agent(_)) => Some(crate::mail::unsub::AGENT_WORKING.to_owned()),
             Some(crate::mail::UnsubState::Sending) => Some("Unsubscribing…".to_owned()),
             Some(crate::mail::UnsubState::Mailing(_)) => Some("Sending the unsubscribe message…".to_owned()),
             _ => None,
         };
         let page = matches!(way, crate::mail::UnsubWay::Page(_));
-        second = second.child(if let Some(said) = said {
-            text(said.clone()).key(format!("unsubscribe-{}", h.id)).font(ty::META).color(i.faint).role("status").label(said)
-        } else {
-            let target = h.id.clone();
-            let label = if page { "Unsubscribe (opens the list's page)" } else { "Unsubscribe" };
-            k.interactive(
-                row()
-                    .key(format!("unsubscribe-{}", h.id))
-                    .role("button")
-                    .label(label)
-                    .h(28.0)
-                    .px(6.0)
-                    .my(-4.0)
-                    .center()
-                    .radius(6.0)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(text("Unsubscribe").font(ty::META).color(i.faint).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Unsubscribe(target.clone()), tx)),
-            )
-        });
+        // The list kept sending after the person left it: a line of its own under this one.
+        still = crate::mail::unsub::still_sending(h.date, mail.unsub_done_at(&h.id)).map(|done| crate::parts::unsub::still_sending::<S>(k, mail, &h.id, h.from.address.as_deref(), done));
+        if still.is_none() {
+            second = second.child(if let Some(said) = said {
+                text(said.clone()).key(format!("unsubscribe-{}", h.id)).font(ty::META).color(i.faint).role("status").label(said)
+            } else {
+                let target = h.id.clone();
+                let label = if page { "Unsubscribe (opens the list's page)" } else { "Unsubscribe" };
+                k.interactive(
+                    row()
+                        .key(format!("unsubscribe-{}", h.id))
+                        .role("button")
+                        .label(label)
+                        .h(28.0)
+                        .px(6.0)
+                        .my(-4.0)
+                        .center()
+                        .radius(6.0)
+                        .focusable(true)
+                        .focus_ring(2.0, 1.0, i.accent)
+                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                        .cursor(rune::Cursor::Pointer)
+                        .child(text("Unsubscribe").font(ty::META).color(i.faint).a11y_hidden())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Unsubscribe(target.clone()), tx)),
+                )
+            });
+        }
     }
     // Each message is a heading (who wrote it and when), so a screen reader moves message by
     // message.
@@ -1915,7 +1927,7 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     // left at 640 wide.
     let folded = look.measure < reading::NARROW || name_room < look.sender.size * 0.58 * (who_said.chars().count().min(10) as f32);
     let date = text(when).font(ty::META).color(i.faint).help(exact(mail, h.date)).a11y_hidden();
-    top.child(col().grow(1.0).min_w(0.0).gap(2.0).child(name).child(second).children(images_under.map(|e| row().child(e))))
+    top.child(col().grow(1.0).min_w(0.0).gap(2.0).child(name).child(second).children(images_under.map(|e| row().child(e))).children(still.map(|e| row().child(e))))
         .child(row().h(look.sender.line_height).gap(2.0).center_y().child(message_actions::<S>(k, mail, key, m, in_html, folded)).child(date.ml(6.0)))
 }
 
@@ -2039,7 +2051,7 @@ fn details(k: &Kit, mail: &Mail, m: &ReaderMessage) -> El {
     }
     // Signed (an S/MIME or OpenPGP signature part): said, never "verified": Inbox doesn't check it.
     if let Some(kind) = h.attachments.iter().find_map(|f| files::signature_part(&f.name, &f.mime)) {
-        c = c.child(line("Signed", format!("{kind} · not checked by Inbox")));
+        c = c.child(line("Signed", format!("{kind} · not checked by Crypt")));
     }
     c.child(line("Date", exact(mail, h.date)))
 }
@@ -2378,6 +2390,8 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
     let fold_original = facts.as_ref().is_some_and(|f| f.says_all(h.from.address.as_deref()));
     let original_folded = fold_original && !mail.is_invitation_original_open(&h.id);
     body = body.children(invite::<S>(k, mail, key, m, look, fold_original.then_some(!original_folded)));
+    // Its smart card, where there's no invitation (parts/glance.rs).
+    body = body.children(crate::parts::glance::card::<S>(k, mail, key, m, &sender_name(mail, &key.account, m), look));
     // What folds: the text's fold where the text is what's shown; formatted mail folds where its
     // HTML was cut at a quote (with its text, or by its mail program's marks alone).
     // The cut as the shown document was prepared (sync decided it), so a fold never hides history
@@ -2546,7 +2560,10 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
             }
         })
         .child(header::<S>(k, mail, html, key, m, look, in_html));
-    if let Some(doubt) = sender_doubt(mail, m) {
+    // A sign of impersonation the engine found speaks first (parts/impostor.rs).
+    if let Some(line) = crate::parts::impostor::line(k, m) {
+        c = c.child(line);
+    } else if let Some(doubt) = sender_doubt(mail, m) {
         c = c.child(row().key("sender-doubt").w_full().mt(-6.0).role("note").label(doubt.clone()).child(text(doubt).font(ty::META).color(theme::ink(k.dark).muted).wrap().w_full().a11y_hidden()));
     }
     if let Some(p) = problem_line::<S>(k, mail, m) {
@@ -2569,8 +2586,8 @@ fn problem_line<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> 
         "unreadableHeader" => "Its sender and subject couldn't be read; the rest is shown as it came.".to_owned(),
         "unreadableStructure" => "Its layout couldn't be read, so its first part is shown as plain text.".to_owned(),
         "unreadableMessage" => "This message couldn't be read; only that it arrived is known.".to_owned(),
-        "encrypted" if files => "This message is encrypted, and Inbox can't open it. Save the encrypted file below to open it in an app that has the key.".to_owned(),
-        "encrypted" => "This message is encrypted, and Inbox can't open it. File › Save Original… keeps it, to open in an app that has the key.".to_owned(),
+        "encrypted" if files => "This message is encrypted, and Crypt can't open it. Save the encrypted file below to open it in an app that has the key.".to_owned(),
+        "encrypted" => "This message is encrypted, and Crypt can't open it. File › Save Original… keeps it, to open in an app that has the key.".to_owned(),
         _ => return None,
     };
     let mut r = row().key("problem").w_full().gap(6.0).center_y().flex_wrap().role("note").label(said.clone()).child(text(said).font(ty::UI).color(i.muted).wrap().shrink().a11y_hidden());
@@ -2779,6 +2796,9 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     if n > 1 {
         meta.push(format!("{n} messages"));
     }
+    // Remind me if no reply: when it comes back, or that no one has.
+    meta.extend(crate::parts::followup::byline(mail, key));
+    meta.extend(crate::parts::quiet::byline(mail, key));
     let mut byline = row().key("byline").gap(8.0).center_y();
     let has_byline = !meta.is_empty();
     // Read as words, without the dots between them.
@@ -2795,7 +2815,9 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
         // whole subject under the pointer and in its heading's name.
         .child(text(subject.clone()).font(if subject.chars().count() > 90 || (short && subject.chars().count() > 40) { reading::TITLE_NARROW } else { look.title }).color(i.text).wrap().max_lines(if short { 2 } else { 4 }).help(if short || subject.chars().count() > 160 { subject.clone() } else { String::new() }).selectable(true).role("heading").level(1).label(subject.clone()))
         // Nothing to say under the title (one account, one message): no line.
-        .children((has_byline && !short).then_some(byline));
+        .children((has_byline && !short).then_some(byline))
+        // A long conversation's gist, with its messages (gist.rs).
+        .children(page.filter(|_| !short).and_then(|p| crate::parts::gist::of(mail, p)).map(|g| crate::parts::gist::line(k, g)));
     // A short window (split view, a laptop's half): the subject is one line in the action line
     // instead of a title block, so the message starts in the window's top third (74).
     let mut title = Some(title);
@@ -2999,7 +3021,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // open, always shows. It waits as the keys step too: a page still drawing its body's loading
     // lines is a guess at its height, and a box under it would move when the body lands.
     let ready = page_ready(mail, html, key, look);
-    let boxed = can_reply && (composing || (ready && !last_draft));
+    let boxed = can_reply && (composing || (ready && !last_draft && !mail.on_feed()));
     // The page follows the cursor in the frame it moves: the title, sender and date from what
     // the list has, the body as soon as it's here (read and formatted ahead for the next ones).
     let shown_key = crate::mail::key_str(key);
@@ -3035,7 +3057,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
                 row().w_full().px(INSET).grow(1.0).child(crate::parts::compose::area::<S>(k, mail, composer, look))
             } else {
                 // Its words on the text's edge, its fill past it.
-                row().w_full().child(rune::memo("reply-closed", box_v.unwrap_or(0), || reply_box::<S>(k, &to, draft_words, has_draft, no_reply)))
+                col().w_full().child(row().w_full().child(rune::memo("reply-closed", box_v.unwrap_or(0), || reply_box::<S>(k, &to, draft_words, has_draft, no_reply)))).children(crate::parts::chips::line::<S>(k, mail).map(|l| l.px(INSET)))
             }
         }));
     let width = look.measure;
@@ -3293,7 +3315,7 @@ fn link_hint<S: Host>(k: &Kit, html: &Html) -> Option<El> {
     let bar = move |e: El| bar(e).key("link-hint").min_h(24.0).px(8.0).py(3.0).gap(6.0).center_y().radius(6.0).fill(i.raised).border(1.0, i.edge);
     if refused {
         let scheme = url.split(':').next().unwrap_or("").to_owned();
-        let said = format!("Inbox opens web and mail links only; this is a “{scheme}:” link.");
+        let said = format!("Crypt opens web and mail links only; this is a “{scheme}:” link.");
         return Some(bar(row()).role("status").label(said.clone()).child(text(said).font(ty::META).color(i.muted).truncate()));
     }
     let (host, path) = match &check {

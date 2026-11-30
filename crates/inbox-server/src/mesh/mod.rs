@@ -675,6 +675,7 @@ impl Core {
     }
 
     fn set_bound(self: &Arc<Self>, bound: Vec<SocketAddr>) {
+        let listening = !bound.is_empty();
         {
             let mut now = self.bound.lock().unwrap_or_else(|p| p.into_inner());
             if *now == bound {
@@ -684,6 +685,10 @@ impl Core {
         }
         self.binding.send_modify(|n| *n += 1);
         self.say_facts();
+        // Rebinding to the same address leaves facts unchanged; still wake peers at once.
+        if listening && self.with(|own| !own.removed) == Some(true) {
+            self.table.nudge_all();
+        }
     }
 
     /// Whether the listener is at this address now.
@@ -702,16 +707,22 @@ impl Core {
 
     /// Says this server's own facts when they changed.
     fn say_facts(self: &Arc<Self>) {
+        let said = self.with(|own| (!own.removed).then(|| own.list.server(&own.me().0).map(|s| s.facts.clone())).flatten()).flatten();
+        let Some(said) = said else { return };
         let mut addresses = self.own_addresses();
+        // When nothing is bound (reach off, network down, start or stop), keep the last published
+        // listener addresses so peers do not erase how to reach this server again.
+        if addresses.is_empty() {
+            addresses.extend(said.addresses.iter().filter(|url| socket(url).is_some()).cloned());
+        }
         if let Some(served) = self.served()
             && let crate::tunnel::Status::On { host } = &*served.remote.status().borrow()
         {
             addresses.push(format!("wss://{host}"));
         }
         let now = Facts { counter: 0, name: self.name(), addresses, version: self.version.clone(), protocol: crate::PROTOCOL };
-        let said = self.with(|own| own.list.server(&own.me().0).map(|s| s.facts.clone()));
         let same = |f: &Facts| f.name == now.name && f.addresses == now.addresses && f.version == now.version && f.protocol == now.protocol;
-        if matches!(said, None | Some(None)) || said.flatten().is_some_and(|f| same(&f)) {
+        if same(&said) {
             return;
         }
         let _done = self.change(|own| {

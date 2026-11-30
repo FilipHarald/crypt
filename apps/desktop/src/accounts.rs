@@ -132,6 +132,8 @@ pub struct Discovery {
     pub note: Option<String>,
     /// The server settings open: the engine couldn't tell (and only then).
     pub open_server: bool,
+    /// Its outgoing server as found (host, port, STARTTLS), set up with the account (IMAP).
+    pub smtp: Option<(String, u16, bool)>,
 }
 
 /// The engine's Discover (round 5) as the form takes it: Google, Microsoft, or an IMAP server
@@ -198,7 +200,8 @@ pub fn from_engine(d: inbox_api::Discovery) -> Discovery {
         _ if unsure => Some(crate::words::fill("Couldn't find the server for {domain}. Fill in its settings.", &[("domain", &domain)])),
         _ => None,
     };
-    Discovery { provider, source, note, open_server: unsure }
+    let smtp = d.smtp.first().map(|s| (s.host.clone(), s.port, s.security == inbox_api::Security::Starttls));
+    Discovery { provider, source, note, open_server: unsure, smtp }
 }
 
 /// A field of the form, for edits and focus.
@@ -474,6 +477,8 @@ impl Form {
             password: Zeroizing::new(self.password.text.clone()),
             test_ca: ca.filter(|_| fixture),
             fixture_secret_file: fixture,
+            // Its outgoing server as discovered, set up with the same sign-in as it is added.
+            smtp: self.discovery.as_ref().and_then(|d| d.smtp.clone()).map(|(host, port, starttls)| inbox_api::SmtpServer { host, port, tls: if starttls { Tls::Starttls } else { Tls::Implicit } }),
         })
     }
 
@@ -588,13 +593,6 @@ pub enum Action {
     Rename,
     /// Leave the name as it was (Escape).
     CancelRename,
-    /// Start switching sending on for an account (allowing changes first where Google needs it).
-    SwitchOn(String),
-    /// The account the test message goes to.
-    CheckTo(String),
-    /// Send the test message.
-    RunCheck,
-    CancelCheck,
     /// The folder step: this folder (None: no folder) for this role, until Done.
     PickRole(&'static str, Option<String>),
     /// The folder step: name the folders chosen (SetMailboxRole) and close.
@@ -679,33 +677,6 @@ pub struct RolesStep {
     pub picks: Vec<(&'static str, Option<String>, bool)>,
 }
 
-/// Switching sending on for an account: a delivery check from it to another of the person's
-/// accounts.
-pub struct Check {
-    pub account: String,
-    /// The account the test message goes to (the account itself, with no other).
-    pub to: String,
-    pub stage: CheckStage,
-    /// Started from a notice where the person asked to write: the composer to open once
-    /// sending is on.
-    pub then: Option<crate::compose::Mode>,
-    /// The conversation it was asked about (a reply or forward).
-    pub thread: Option<inbox_api::Key>,
-    /// When it passed: held this long for the directory to say the account can send.
-    pub passed_at: Option<rune::time::Instant>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CheckStage {
-    /// The one line saying what will be sent, and to which account.
-    Confirm,
-    /// Google is asked to allow changes first.
-    Allowing,
-    /// The test message on its way: the engine's request and what's happening, in words.
-    Running { request: u64, words: String },
-    Done { ok: bool, words: String },
-}
-
 #[derive(Default)]
 pub struct Accounts {
     /// The folder step after adding an IMAP account (shown in the add account sheet).
@@ -763,8 +734,6 @@ pub struct Accounts {
     pub google_ready: bool,
     /// The account being renamed and its name as typed.
     pub renaming: Option<(String, rune::TextEdit)>,
-    /// Sending being switched on.
-    pub check: Option<Check>,
     /// Google sign-in clients the person brought, and which account uses which.
     pub clients: crate::clients::Clients,
     /// A client being renamed in Settings (its ID) and its name as typed.

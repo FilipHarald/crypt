@@ -25,7 +25,7 @@ impl Updates {
         self.enabled.then_some(if self.ready() {
             "A new version is ready. Restart to update."
         } else if self.current {
-            "Inbox is up to date."
+            "Crypt is up to date."
         } else {
             CHECK
         })

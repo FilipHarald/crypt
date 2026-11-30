@@ -163,6 +163,31 @@ pub enum Answer {
     Mesh(crate::mesh::MeshView),
     /// OpenCode's answer: how it stands, and what it offers.
     OpenCode(OpenCode),
+    /// Follow-ups waiting and returned.
+    FollowUps(Vec<crate::followup::FollowUp>),
+    /// Muted conversations and blocked senders.
+    Quiet(crate::quiet::Quiet),
+    /// Knowing the mail (know.rs): a question's answer.
+    Know(crate::know::KnowAnswer),
+    /// WriteDraft's answer: the words, or why there are none.
+    Written(Written),
+    /// SuggestReplies' answer.
+    Suggested(Suggested),
+    /// The autopilot rules kept here and what they did lately.
+    Autopilot(crate::rules::Autopilot),
+    /// A dry run's answer: what a rule matches now.
+    RuleMatches(crate::rules::RuleMatches),
+    /// ReadRule's answer.
+    RuleReading(crate::rules::Reading),
+    /// A page of every file in some mail (Files).
+    FilePage(crate::FilePage),
+    /// Cleanup's groups, the most conversations first.
+    SenderGroups(Vec<SenderGroup>),
+    /// The screener: on or off, and the senders it holds, newest first.
+    Screened {
+        on: bool,
+        senders: Vec<SenderGroup>,
+    },
 }
 /// How this Mac's OpenCode connection stands, for Settings › OpenCode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -237,4 +262,65 @@ pub enum Event {
         from: Option<String>,
         to: String,
     },
+}
+
+/// A message OpenCode wrote (WriteDraft): its words, plain text without the signature, or why
+/// there are none (the app's words are its own).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Written {
+    pub text: String,
+    pub problem: Option<WriteProblem>,
+    /// The model's limit ends at this UTC ms (problem Limit), when the server said.
+    pub resumes_at_ms: Option<i64>,
+}
+/// Why OpenCode wrote nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteProblem {
+    /// OpenCode isn't connected here (Settings › OpenCode).
+    Off,
+    /// The server didn't answer in time, refused, or isn't running.
+    Away,
+    /// The model is at its limit.
+    Limit,
+    /// It answered with nothing to use.
+    Empty,
+}
+/// Short replies OpenCode offers for a conversation's newest message (SuggestReplies): none when
+/// it doesn't plainly ask the person something, or OpenCode is off or unsure.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Suggested {
+    /// The message they answer.
+    pub message: String,
+    pub replies: Vec<String>,
+}
+/// Cleanup's group: one sender's conversations in an account's inbox.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SenderGroup {
+    pub account: String,
+    /// The sender's address, lowercased.
+    pub sender: String,
+    /// The name on their newest message; their address when it has none.
+    pub name: String,
+    /// Their conversations in the inbox, newest first.
+    pub conversations: Vec<String>,
+    /// How many of those have something unread.
+    pub unread: u32,
+    pub latest_ms: i64,
+    /// The newest conversation's subject.
+    pub subject: String,
+    /// Their newest message that can be unsubscribed from, the conversation it's in, and how
+    /// (its List-Unsubscribe): None when none of theirs can.
+    pub unsubscribe: Option<(String, String, crate::mail::Unsubscribe)>,
+}
+/// What the person chose about a sender (`Command::SenderChoice`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SenderChoiceKind {
+    /// Cleanup leaves them out.
+    Keep,
+    /// The screener lets their mail into the inbox.
+    Yes,
+    /// The screener keeps their mail out of the inbox.
+    No,
 }

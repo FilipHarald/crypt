@@ -61,6 +61,8 @@ pub struct MacState {
     pub login: inbox_mac::LoginItem,
     /// Why turning opening at login on or off didn't take, said once.
     pub login_error: Option<String>,
+    /// Which app opens email links (`native::read_mail_links`).
+    pub mail_links: inbox_mac::MailLinks,
     #[cfg(all(crypt_release, not(debug_assertions)))]
     pub update_label: Option<&'static str>,
 }
@@ -79,4 +81,6 @@ pub enum MacChange {
     OpenLoginItems,
     /// System Settings at Notifications, where the person turned them off.
     OpenNotificationSettings,
+    /// Email links open in Inbox: the system asks the person to confirm.
+    UseForMailLinks,
 }

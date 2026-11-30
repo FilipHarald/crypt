@@ -114,4 +114,12 @@ pub trait Host: 'static {
     fn compose_later_unread(&mut self);
     /// Send as `address` of `account`.
     fn compose_from(&mut self, account: String, address: String);
+    /// Draft with OpenCode's change line, as typed (write.rs).
+    fn writer_edit(&mut self) -> &mut TextEdit;
+    /// Settings › Snippets' open one: its text (true) or its name, as typed.
+    fn snippet_edit(&mut self, text: bool) -> &mut TextEdit;
+    /// The rule sheet's sentence, or a When or Then row's words.
+    fn rule_edit(&mut self, field: crate::mail::rules::Field) -> &mut TextEdit;
+    /// Settings › Agents: a press in the section (a setup copied, a choice for an agent).
+    fn agents_act(&mut self, act: crate::agents::Act, tx: &mut Tx);
 }

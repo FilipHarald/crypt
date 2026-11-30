@@ -75,7 +75,7 @@ pub(crate) fn set_login_item(on: bool) -> Result<LoginState, String> {
     let entry = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=Inbox\n\
+         Name=Crypt\n\
          Comment=Email client\n\
          Exec={}\n\
          Icon=ly.anoma.inbox\n\

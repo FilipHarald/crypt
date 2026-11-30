@@ -3,6 +3,7 @@
 //! so Today always has mail in it.
 
 mod automated;
+mod cards;
 mod conversations;
 mod directory;
 mod html;
@@ -256,6 +257,7 @@ pub fn generate(clock: LocalClock, seed: u32, scale: usize) -> MailData {
         });
     }
 
+    threads.extend(cards::threads(&clock, &accounts, directory::OWNER, &mut next_id));
     threads.sort_by_key(|t| std::cmp::Reverse(t.last_ms));
     MailData { accounts, mailboxes: directory::mailboxes(), threads, owner: directory::OWNER.into() }
 }

@@ -102,7 +102,13 @@ pub enum Command {
     /// POSTs RFC 8058's "List-Unsubscribe=One-Click" to the first https target and answers
     /// `Configured` (a non-2xx answer is Provider "unsubscribeRefused"); Mail sends the first
     /// mailto target through the normal sending path, held and undoable, and answers
-    /// `Submission`. Both need the account's send check ("sendCheckRequired").
+    /// `Submission`. Both need the account's send check ("sendCheckRequired"). Agent hands the
+    /// first https target (one-click's rule for where it may point) and the account's address to
+    /// the connected OpenCode server's agent, which opens the page in a browser and finishes it;
+    /// it needs OpenCode connected (Permission "openCodeOff"), not the send check, and answers
+    /// `Configured` once the agent says it is done, else Provider Refused "unsubscribeSignIn",
+    /// "unsubscribeNoBrowser" or "unsubscribeAgentFailed", or Unavailable "openCodeAway".
+    /// One run a page at a time (another while it runs: Busy).
     Unsubscribe {
         key: Key,
         message: String,
@@ -655,6 +661,108 @@ pub enum Command {
         edit: Edit,
     },
     Undo(i64),
+    /// "Remind me if no reply": back to the inbox at `until_ms` (at least a minute ahead), unread
+    /// and at the top, unless someone else writes in the conversation first. Gmail accounts only
+    /// (Invalid elsewhere). One per conversation (or draft): setting it again moves it. Answers
+    /// Configured.
+    FollowUp { target: crate::followup::FollowTarget, until_ms: i64 },
+    /// Not anymore: the follow-up (waiting or returned) is forgotten. Answers Configured.
+    Unfollow(crate::followup::FollowTarget),
+    /// Follow-ups waiting and returned (one account, or all). Answers FollowUps.
+    FollowUps(Option<String>),
+    /// Mute a conversation (on), or not anymore: its later replies stay out of the inbox unless
+    /// they're to the person alone. It isn't moved by this (the app marks it done with its own
+    /// action); undoing that action within moments unmutes it. Answers Configured.
+    Mute { key: Key, on: bool },
+    /// Block a sender's address (on), or not anymore: their new mail goes to Trash, on every
+    /// account. `from`: the conversation it was done from (undoing that conversation's action
+    /// within moments unblocks). Answers Configured.
+    Block { address: String, name: String, on: bool, from: Option<Key> },
+    /// Muted conversations and blocked senders. Answers Quiet.
+    Quiet,
+    /// Knowing the mail (know.rs): a question asked of it.
+    Know(crate::know::Know),
+    /// Write a message in the person's own voice with OpenCode's default model, once Settings ›
+    /// OpenCode is connected: the conversation (up to the message replied to), a few messages
+    /// the person sent (to the same people first, then ones like this) as examples of how they
+    /// write, and `draft` rewritten as `instruction` asks when they're given. Never sends and
+    /// never saves: the app puts the words in its own draft. Answers `Written`, with `problem`
+    /// set and no words when OpenCode is off, away or at its limit.
+    WriteDraft {
+        account: String,
+        /// The conversation replied to; None for a new message, written from `instruction` and
+        /// the examples alone.
+        conversation: Option<String>,
+        /// The message replied to; the conversation's newest when None.
+        message: Option<String>,
+        /// Who it goes to (addresses): the examples are chosen by them first.
+        to: Vec<String>,
+        /// The words so far, without the signature or the quoted original; empty for a first draft.
+        draft: String,
+        /// What the person asked for ("shorter", "say no politely"), when they did.
+        instruction: Option<String>,
+        /// The signature Inbox puts under the words: taken off the answer if the model wrote it too.
+        signature: String,
+    },
+    /// Short replies to the conversation's newest message, when it plainly asks the person
+    /// something a few words settle and Settings › OpenCode is connected: two or three, in the
+    /// person's voice, from OpenCode's default model. Never sends. Answers `Suggested`, with no
+    /// replies when there's nothing to offer.
+    SuggestReplies { account: String, conversation: String },
+    /// The autopilot rules kept here and what they did lately. Answers `Autopilot`.
+    Rules,
+    /// Keep a rule: made under its id when new, replaced when `revision` isn't older than the
+    /// kept one. A rule that is on and labels makes its label on each Gmail account it covers when
+    /// there is none. Answers `Autopilot`; Invalid when it is on and `rules::problem` finds one.
+    PutRule(crate::rules::Rule),
+    /// Forget a rule (what it did stays undoable). Answers `Autopilot`.
+    DeleteRule(String),
+    /// What a rule's conditions match in the inboxes now. Answers `RuleMatches`.
+    DryRunRule(crate::rules::Rule),
+    /// Do a kept rule's actions now to the conversations it matches in the inboxes (as a dry run
+    /// finds them), one run logged and undoable as when new mail comes. Answers `Autopilot`.
+    RunRule(String),
+    /// Undo one time a rule acted (`RuleRun.seq`), every conversation it touched. Answers
+    /// `Autopilot`; Stale when it can't be undone anymore.
+    UndoRuleRun(i64),
+    /// Read a sentence as a rule: by plain rules here, then, when OpenCode is connected and words
+    /// were left over, once by its model. Answers `RuleReading`.
+    ReadRule(String),
+    /// Every file in some mail, newest first (the attachment browser): the files of the messages
+    /// a search finds (`text` as SearchMail reads it, "" for every message; `scope` as
+    /// SearchMail's), or with `conversation` that conversation's (`text` and `scope` unused).
+    /// Left out: parts with no file name, pictures a message shows in place (an image with a
+    /// Content-ID under 24 KB), signature parts (S/MIME, OpenPGP) and encrypted messages' parts.
+    /// `limit` 1 to 200; `after` continues from a page's `next`. A local read. Answers
+    /// `FilePage`.
+    Files {
+        text: String,
+        scope: String,
+        conversation: Option<Key>,
+        after: Option<String>,
+        limit: usize,
+    },
+    /// Cleanup: the inbox's conversations grouped by who sent them, the most first (senders with
+    /// two or more, up to 200; senders the person chose to keep are left out). Answers
+    /// SenderGroups. Read from this server's store, never the network.
+    SenderGroups,
+    /// A choice about a sender, kept on this server: Keep (Cleanup leaves them out), Yes (the
+    /// screener lets their mail into the inbox), No (it keeps it out); None takes the choice back.
+    /// Answers Configured.
+    SenderChoice {
+        account: String,
+        sender: String,
+        choice: Option<SenderChoiceKind>,
+    },
+    /// The screener: on, mail from a first-time sender to the Important split is held out of the
+    /// inbox (from now on, never what came before) until the person says yes or no
+    /// (SenderChoice); off, everything it holds goes back to the inbox. Off until turned on.
+    /// Answers Configured.
+    Screener {
+        on: bool,
+    },
+    /// Whether the screener is on, and the senders it holds, newest first. Answers Screened.
+    ScreenedSenders,
 }
 impl Command {
     /// Only a client on the engine's own computer may ask for it: it reads or writes a path the
@@ -676,6 +784,7 @@ impl Command {
             Self::RunSendCheck { .. }
             | Self::RenameAccount { .. }
             | Self::People { .. }
+            | Self::Files { .. }
             | Self::BeginSendCheck { .. }
             | Self::ConfirmSendCheck(_)
             | Self::DriveOutgoing(_)
@@ -799,7 +908,24 @@ impl Command {
             | Self::Probe(_)
             | Self::Open { .. }
             | Self::Act { .. }
+            | Self::Rules
+            | Self::PutRule(_)
+            | Self::DeleteRule(_)
+            | Self::DryRunRule(_)
+            | Self::RunRule(_)
+            | Self::UndoRuleRun(_)
+            | Self::ReadRule(_)
+            | Self::SenderGroups
+            | Self::SenderChoice { .. }
+            | Self::Screener { .. }
+            | Self::ScreenedSenders
             | Self::Undo(_) => false,
+            Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => false,
+            Self::Mute { .. } | Self::Block { .. } | Self::Quiet => false,
+            Self::Know(_) => false,
+            // The server the app is on writes it, with the OpenCode its person connected there.
+            Self::WriteDraft { .. } => false,
+            Self::SuggestReplies { .. } => false,
         }
     }
     /// Whether it may be asked of any server, any number of times: what it names is the same on
@@ -816,6 +942,7 @@ impl Command {
             Self::BeginDraft { id, .. } | Self::AttachBytes { id, .. } => id.is_some(),
             // Reads.
             Self::People { .. }
+            | Self::Files { .. }
             | Self::Directory
             | Self::Summaries { .. }
             | Self::MonthCounts { .. }
@@ -842,6 +969,9 @@ impl Command {
             | Self::SignInClients
             | Self::Discover { .. }
             | Self::DiscoverAccount { .. }
+            | Self::Rules
+            | Self::DryRunRule(_)
+            | Self::ReadRule(_)
             | Self::Mesh => true,
             // Changes that say how it is to be.
             Self::SubmitMail { .. }
@@ -852,11 +982,15 @@ impl Command {
             | Self::ForbidImages(_)
             | Self::SetDefaultFrom { .. }
             | Self::PutDraft { .. }
+            | Self::PutRule(_)
+            | Self::DeleteRule(_)
             | Self::DiscardDraft { .. } => true,
             // What a window asks of whichever server it is on.
             Self::CheckNow(_)
             | Self::SetForeground(_)
-            | Self::VisibleScope { .. } => true,
+            | Self::VisibleScope { .. }
+            | Self::SenderGroups
+            | Self::ScreenedSenders => true,
             Self::RunSendCheck { .. }
             | Self::RenameAccount { .. }
             | Self::TestSmtp { .. }
@@ -949,7 +1083,19 @@ impl Command {
             | Self::DisconnectOpenCode
             | Self::OpenCodeStatus
             | Self::SetOpenCodeModel { .. }
+            | Self::RunRule(_)
+            | Self::UndoRuleRun(_)
+            | Self::SenderChoice { .. }
+            | Self::Screener { .. }
             | Self::Undo(_) => false,
+            // Changes that say how it is to be, and their read.
+            Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => true,
+            Self::Mute { .. } | Self::Block { .. } | Self::Quiet => true,
+            // Reads, and a question: any server answers it the same.
+            Self::Know(_) => true,
+            // A model's answer differs each time: asked of the server the app is on, once.
+            Self::WriteDraft { .. } => false,
+            Self::SuggestReplies { .. } => false,
         }
     }
     /// Whether it carries a number only one server knows: a revision, a list's cursor, an op, a send,
@@ -988,10 +1134,12 @@ impl Command {
             | Self::KeepSignIn { .. }
             | Self::GoogleRedirect { .. }
             | Self::AddPrepared(_)
+            | Self::UndoRuleRun(_)
             | Self::DiscardPrepared(_) => true,
             Self::RunSendCheck { .. }
             | Self::RenameAccount { .. }
             | Self::People { .. }
+            | Self::Files { .. }
             | Self::TestSmtp { .. }
             | Self::BeginSendCheck { .. }
             | Self::BeginDraft { .. }
@@ -1094,7 +1242,22 @@ impl Command {
             | Self::AuthorizeGoogleModify { .. }
             | Self::FlushDraft { .. }
             | Self::ResolveDraft { .. }
+            | Self::Rules
+            | Self::PutRule(_)
+            | Self::DeleteRule(_)
+            | Self::DryRunRule(_)
+            | Self::RunRule(_)
+            | Self::ReadRule(_)
+            | Self::SenderGroups
+            | Self::SenderChoice { .. }
+            | Self::Screener { .. }
+            | Self::ScreenedSenders
             | Self::Probe(_) => false,
+            Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => false,
+            Self::Mute { .. } | Self::Block { .. } | Self::Quiet => false,
+            Self::Know(_) => false,
+            Self::WriteDraft { .. } => false,
+            Self::SuggestReplies { .. } => false,
         }
     }
     /// Only reads what is here: the engine's read pool answers it, apart from its worker.
@@ -1119,7 +1282,8 @@ impl Command {
             | Self::SearchMail { .. }
             | Self::Locate(_)
             | Self::DraftRows { .. }
-            | Self::NewMail { .. }
-        )
+            | Self::Files { .. }
+            | Self::SenderGroups
+        ) || matches!(self, Self::Know(k) if k.is_read())
     }
 }

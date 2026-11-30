@@ -196,14 +196,42 @@ fn away(s: &App, k: &Kit) -> Option<El> {
     Some(text(words).key("link-line").font(ty::META).color(theme::ink(k.dark).muted).truncate().shrink().min_w(0.0).mr(10.0).role("status").label(words))
 }
 
+/// What the list's band has left for the screener's line (parts/clean.rs) once its tabs, whole,
+/// and everything else in it have their room.
+fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
+    let mail = &s.mail;
+    let wide = |words: &str, font: rune::TextStyle| rune::text::measure(words, &[], font, None).0.ceil();
+    let named = |name: &str, unread: usize, gap: f32| wide(name, ty::TAB_ON) + if unread > 0 { gap + wide(&crate::mail::dir::grouped(unread), ty::META) } else { 0.0 };
+    let tabs = mail.tabs();
+    let words: f32 = if tabs.is_empty() {
+        named(&mail.title(), mail.directory().shown_unread(&mail.route().scope), 8.0)
+    } else {
+        tabs.iter().map(|t| named(&t.name, t.unread, 7.0)).sum::<f32>() + 26.0 * (tabs.len() - 1) as f32
+    };
+    let (_, top) = head(chrome.height);
+    let (lead, trail) = if top < 20.0 { (chrome.lights, if a.side == 0.0 { chrome.trailing } else { 0.0 }) } else { (0.0, 0.0) };
+    let start = f::text_x().max((f::dot_x() - f::target() / 2.0).max(lead) + f::target());
+    // "3 new", the service's line, then the controls at the end, with the gaps between.
+    let n = mail.arrived();
+    let chip = if n > 0 && list::scrolled() > 1.0 { 14.0 + 16.0 + 11.0 + 5.0 + wide(&format!("{n} new"), weight(ty::META, 520.0)) } else { 0.0 };
+    let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0);
+    let glyphs = 1 + usize::from(sidebar::can_compose(mail)) + usize::from(a.side == 0.0);
+    let mut end = glyphs as f32 * f::target() + 4.0 * (glyphs - 1) as f32;
+    if a.side == 0.0 && f::width() >= 640.0 && mail.directory().ready && mail.directory().demo() {
+        end += 4.0 + 20.0 + wide("Add account", ty::UI);
+    }
+    f::width() - start - words - chip - 12.0 - away - end - (f::end() - 8.0 + trail)
+}
+
 fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
     let (b, gap) = band("list-bar", chrome, a.side == 0.0);
     b.child(folders_button(k, mail))
         .child(el().w(gap).a11y_hidden())
-        .child(tabs(k, mail).unwrap_or_else(|| place(k, mail)))
+        .child(crate::parts::clean::title(k, mail).unwrap_or_else(|| tabs(k, mail).unwrap_or_else(|| place(k, mail))))
         .children(arrived(k, mail).map(|e| e.ml(14.0)))
         .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
+        .children(crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome)))
         .children(away(s, k))
         .child(band_end(k, mail, a))
 }
@@ -223,12 +251,24 @@ fn find_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .child(glyph_button(k, "find-close", &icons::CLOSE, "Close search", Some("Esc".into()), false, Event::FindClose))
 }
 
+/// The band over the attachment browser: back to where it was opened, its name and how many.
+fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
+    let mail = &s.mail;
+    let (b, gap) = band("files-bar", chrome, a.side == 0.0);
+    b.child(actions::back_glyph::<App>(k, &mail.browse_back_name()))
+        .child(el().w((gap - 8.0).max(0.0)).a11y_hidden())
+        .child(crate::parts::browse::title(k, mail))
+        .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
+        .children(away(s, k))
+        .child(band_end(k, mail, a))
+}
+
 /// The list, its band over it. Under search's results, a conversation or a message being
 /// written it stays as it was, out of reach of the keys, the pointer and assistive technology.
 fn list_pane(s: &App, k: &Kit, a: Arrangement, chrome: Chrome, covered: bool) -> El {
     let mail = &s.mail;
     let mut room = col().key("list-room").w_full().h_full().min_h(0.0).child(list::message_list::<App>(k, mail));
-    if mail.finder().is_some() {
+    if mail.finder().is_some() || mail.browse_place().is_some() {
         room = room.a11y_hidden().inert();
     }
     // The store couldn't be read: that, where the mail would be, not an empty list (6B1).
@@ -244,15 +284,26 @@ fn list_pane(s: &App, k: &Kit, a: Arrangement, chrome: Chrome, covered: bool) ->
     if mail.in_scheduled() && mail.finder().is_none() {
         body = body.child(places::scheduled_list(s, k));
     }
+    // Cleanup or the screener over the inbox (parts/clean.rs).
+    if mail.cleaning() || mail.screening() {
+        body = body.child(crate::parts::clean::layer(s, k));
+    }
     let band = if mail.finder().is_some() {
         body = body.child(places::find_results(s, k));
-        find_band(s, k, a, chrome)
+        if mail.split_shown().is_some() { list_band(s, k, a, chrome) } else { find_band(s, k, a, chrome) }
     } else {
         list_band(s, k, a, chrome)
     };
+    // The attachment browser takes the list's place, search's too (parts/browse.rs).
+    let band = if mail.browse_place().is_some() {
+        body = body.child(crate::parts::browse::layer(s, k));
+        files_band(s, k, a, chrome)
+    } else {
+        band
+    };
     // An account whose mail isn't coming in says so here.
     let trouble = places::trouble_line(s, k);
-    let pane = col().key("list-pane").w_full().h_full().min_h(0.0).child(band).children(trouble).children(places::selection_line(s, k)).child(body);
+    let pane = col().key("list-pane").w_full().h_full().min_h(0.0).child(band).children(trouble).children(places::selection_line(s, k)).children(crate::parts::brief::block(s, k)).child(body);
     if covered { pane.inert().a11y_hidden() } else { pane }
 }
 
@@ -300,7 +351,8 @@ fn reader_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
 fn reader_pane(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
     let short = chrome.height < SHORT && !mail.composing_new();
-    let look = crate::layout::ReaderLook { title_in_band: short, ..Layout::Column.reader() };
+    let base = if mail.on_feed() { Layout::Column.feed() } else { Layout::Column.reader() };
+    let look = crate::layout::ReaderLook { title_in_band: short, ..base };
     let body = if mail.composing_new() {
         compose::new_page::<App>(k, mail, &s.composer, look)
     } else if mail.sched_open() && !matches!(mail.selection(), crate::mail::Selection::Reading { .. }) {

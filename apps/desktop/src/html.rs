@@ -1022,6 +1022,8 @@ impl Html {
                 && !self.pictures.contains_key(&id)
                 && let Some(blocked) = self.entries.get(&id).map(|e| e.blocked.clone()).filter(|b| !b.is_empty())
             {
+                // Its trackers are never loaded, images shown or not (parts/glance.rs).
+                let blocked = crate::parts::glance::without_trackers(&id, &body, blocked);
                 self.fetch(id.clone(), blocked);
             }
             self.tick += 1;

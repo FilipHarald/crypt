@@ -123,16 +123,22 @@ impl Table {
         self.lock().get(id).map(|(peer, _)| peer.clone())
     }
 
-    /// A peer for each other member and none else. Nothing before the service serves.
+    /// A peer for each other member and none else. Nothing spawns before the service serves.
     pub fn reconcile(&self, core: &Arc<Core>) {
-        if core.served().is_none() {
-            return;
-        }
         let members = core.with(|own| if own.removed { vec![] } else { own.others().map(|s| (s.id.0.clone(), s.key, s.kind)).collect() }).unwrap_or_default();
         let Some(own) = core.with(|own| (own.identity.public(), own.tls.clone())) else { return };
         let mut peers = self.lock();
-        peers.retain(|id, (peer, _)| peer.shows == own.0 && members.iter().any(|(m, key, _)| m == id && *key == peer.key));
+        peers.retain(|id, (peer, _)| {
+            let keep = peer.shows == own.0 && members.iter().any(|(m, key, _)| m == id && *key == peer.key);
+            if !keep {
+                peer.heard().good = None;
+            }
+            keep
+        });
         self.asked.lock().unwrap_or_else(|p| p.into_inner()).retain(|(id, _), _| members.iter().any(|(m, _, _)| m == id));
+        if core.served().is_none() {
+            return;
+        }
         for (id, key, kind) in members {
             if peers.contains_key(&id) {
                 continue;
@@ -208,7 +214,10 @@ impl Table {
 
     /// A removed member's client, for one word more.
     pub fn last_word(&self, id: &str) -> Option<LastWord> {
-        self.get(id).map(LastWord)
+        self.get(id).map(|peer| {
+            let good = peer.heard().good;
+            LastWord(peer, good)
+        })
     }
 
     /// These accounts are let go of: each member that is reached is told, and waited for until it has
@@ -276,12 +285,11 @@ impl Table {
 }
 
 /// A removed server, told once by the one that removed it.
-pub struct LastWord(Arc<Peer>);
+pub struct LastWord(Arc<Peer>, Option<SocketAddr>);
 
 impl LastWord {
     pub async fn say(self, list: Vec<u8>) {
-        let good = self.0.heard().good;
-        if let Some(at) = good {
+        if let Some(at) = self.1 {
             let _unheard = self.0.client.post(format!("https://{at}/mesh/v1/list")).timeout(QUICK).body(list).send().await;
         }
     }
@@ -350,38 +358,84 @@ impl Request {
     }
 }
 
+/// Addresses to dial for a current member: its listed addresses, or its last working address when
+/// the list carries none. None when this server is removed or the target is not a current member.
+fn dial_addresses(core: &Core, peer: &Peer) -> Option<Vec<SocketAddr>> {
+    let good = peer.heard().good;
+    let (facts, reach) = core.with(|own| {
+        if own.removed || own.me().0 == peer.id {
+            return None;
+        }
+        let server = own.list.server(&peer.id)?;
+        (server.key == peer.key).then(|| (server.facts.clone(), own.reach))
+    })??;
+    let mut addresses = core.addresses_of(&facts);
+    if addresses.is_empty()
+        && let Some(at) = good
+        && core.place.may_ask(at, reach)
+    {
+        addresses.push(at);
+    }
+    addresses.sort_by_key(|a| Some(*a) != good);
+    Some(addresses)
+}
+
+/// Resolves once `peer` is no longer a current member (or this server itself is removed).
+async fn member_gone(core: &Core, peer: &Peer) {
+    let mut changed = core.changed.subscribe();
+    while core.member(&peer.key).is_some_and(|id| id.0 == peer.id) {
+        if changed.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Asks a peer, at the address that answered last or the others it says. Every request is one that
 /// may be made twice.
 async fn ask(core: &Arc<Core>, peer: &Peer, request: Request) -> Result<Vec<u8>, PeerError> {
     let Some(me) = core.id() else { return Err(PeerError::Refused) };
-    let mut addresses = core.with(|own| own.list.server(&peer.id).map(|s| s.facts.clone())).flatten().map(|f| core.addresses_of(&f)).unwrap_or_default();
-    let good = peer.heard().good;
-    addresses.sort_by_key(|a| Some(*a) != good);
-    for at in addresses {
-        let mut asked = peer.client.request(request.method.clone(), format!("https://{at}{}", request.path)).timeout(request.limit).header(routes::WHO, &me);
-        if !request.query.is_empty() {
-            asked = asked.query(&request.query);
+    let Some(addresses) = dial_addresses(core, peer) else { return Err(PeerError::Refused) };
+    let work = async {
+        for at in addresses {
+            if core.member(&peer.key).is_none_or(|id| id.0 != peer.id) {
+                return Err(PeerError::Refused);
+            }
+            let mut asked = peer.client.request(request.method.clone(), format!("https://{at}{}", request.path)).timeout(request.limit).header(routes::WHO, &me);
+            if !request.query.is_empty() {
+                asked = asked.query(&request.query);
+            }
+            if let Some((kind, body)) = &request.body {
+                asked = asked.header(reqwest::header::CONTENT_TYPE, *kind).body(body.clone());
+            }
+            let answer = match asked.send().await {
+                Ok(answer) => answer,
+                // It wasn't there, or wasn't the one: another address may be.
+                Err(e) if e.is_connect() => continue,
+                Err(_) => break,
+            };
+            let status = answer.status();
+            if core.member(&peer.key).is_none_or(|id| id.0 != peer.id) {
+                return Err(PeerError::Refused);
+            }
+            {
+                let mut heard = peer.heard();
+                heard.good = Some(at);
+            }
+            let Some(body) = read(answer, if status.is_success() { request.cap } else { SMALL }).await else { break };
+            if core.member(&peer.key).is_none_or(|id| id.0 != peer.id) {
+                return Err(PeerError::Refused);
+            }
+            peer.mark();
+            return if status.is_success() { Ok(body) } else { Err(refused(core, peer, status, &body)) };
         }
-        if let Some((kind, body)) = &request.body {
-            asked = asked.header(reqwest::header::CONTENT_TYPE, *kind).body(body.clone());
-        }
-        let answer = match asked.send().await {
-            Ok(answer) => answer,
-            // It wasn't there, or wasn't the one: another address may be.
-            Err(e) if e.is_connect() => continue,
-            Err(_) => break,
-        };
-        let status = answer.status();
-        {
-            let mut heard = peer.heard();
-            heard.good = Some(at);
-        }
-        let Some(body) = read(answer, if status.is_success() { request.cap } else { SMALL }).await else { break };
-        peer.mark();
-        return if status.is_success() { Ok(body) } else { Err(refused(core, peer, status, &body)) };
+        peer.heard().failing = true;
+        Err(PeerError::Unreachable)
+    };
+    tokio::select! {
+        biased;
+        () = member_gone(core, peer) => Err(PeerError::Refused),
+        result = work => result,
     }
-    peer.heard().failing = true;
-    Err(PeerError::Unreachable)
 }
 
 /// What a refusal means.
@@ -576,5 +630,188 @@ impl Peers for Handle {
 
     fn preferred(&self, a: &str) -> Option<String> {
         self.0.with(|own| own.list.preferred(a).map(str::to_owned)).flatten()
+    }
+}
+
+#[cfg(all(test, feature = "lab"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::let_underscore_must_use)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use inbox_mesh::{Facts, Identity, Kind, Server};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::mesh::reach::{Lab, Place};
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn dial_counter() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let count = dials.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (at, dials, task)
+    }
+
+    async fn test_core(label: &str) -> (TempDir, Arc<Core>) {
+        let n = now_ms();
+        let dir = std::env::temp_dir().join(format!("inbox-b16-unit-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = Place::Lab(Lab { port: 0, machine: format!("m-{label}"), name: label.to_owned(), others: Arc::default() });
+        let core = Core::open(&dir, "lab", false, place, tokio::runtime::Handle::current()).await;
+        (TempDir(dir), core)
+    }
+
+    fn make_peer(core: &Core, id: &str, key: PublicKey, good: Option<SocketAddr>) -> Arc<Peer> {
+        let (shows, tls) = core.with(|own| (own.identity.public(), own.tls.clone())).unwrap();
+        let client = client(&tls, key).unwrap();
+        let peer = Arc::new(Peer { id: id.to_owned(), key, shows, kind: Kind::Desktop, client, heard: Mutex::default(), nudge: Notify::new() });
+        peer.heard().good = good;
+        peer
+    }
+
+    fn add_member(core: &Arc<Core>, other: &Identity, addresses: Vec<String>) {
+        let _ = core.change(|own| {
+            let me = own.identity.clone();
+            let server = Server { id: other.id(), name: "Peer".into(), kind: Kind::Desktop, key: other.public(), added_by: me.id(), added_ms: now_ms(), facts: Facts::default() };
+            own.list.add_server(&me, server).unwrap();
+            if !addresses.is_empty() {
+                let mut other_list = inbox_mesh::List::from_bytes(&own.list.to_bytes()).unwrap();
+                other_list.say(other, Facts { counter: 0, name: "Peer".into(), addresses, version: "lab".into(), protocol: crate::PROTOCOL }).unwrap();
+                own.list.merge(&other_list.to_bytes()).unwrap();
+            }
+            Ok::<_, std::convert::Infallible>(((), vec![]))
+        });
+    }
+
+    #[tokio::test]
+    async fn in_flight_ask_never_dials_removed_peer_or_after_self_removed() {
+        let (_dir, core) = test_core("removed").await;
+        let (at, dials, server_task) = dial_counter().await;
+
+        // Add peer B with empty listed addresses, and simulate an in-flight request holding
+        // Arc<Peer> with heard().good populated from earlier traffic.
+        let (b, _) = Identity::generate().unwrap();
+        let b_id = b.id().0;
+        add_member(&core, &b, vec![]);
+        let peer_b = make_peer(&core, &b_id, b.public(), Some(at));
+
+        // 1. While B is a current member with empty listed addresses, B16 fallback still dials good.
+        let _ = ask(&core, &peer_b, Request::get("/mesh/v1/changes", vec![], SMALL, QUICK)).await;
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "current member with empty facts should use good fallback");
+
+        // 2. Remove B while the in-flight request still holds Arc<Peer> (with heard().good set):
+        // nothing may be dialled to B after removal.
+        dials.store(0, Ordering::SeqCst);
+        let _ = core.change(|own| {
+            let me = own.identity.clone();
+            let gone = own.list.remove_cascading(&me, &b_id, now_ms());
+            Ok::<_, std::convert::Infallible>(((), gone))
+        });
+        let err = ask(&core, &peer_b, Request::get("/mesh/v1/changes", vec![], SMALL, QUICK)).await;
+        assert_eq!(dials.load(Ordering::SeqCst), 0, "removed peer must not be dialled via heard().good fallback: {err:?}");
+        assert_eq!(err, Err(PeerError::Refused));
+
+        // 3. Unknown peer (never a member) holding an address in heard().good: never dialled.
+        let (unknown, _) = Identity::generate().unwrap();
+        let peer_u = make_peer(&core, &unknown.id().0, unknown.public(), Some(at));
+        let err = ask(&core, &peer_u, Request::get("/mesh/v1/changes", vec![], SMALL, QUICK)).await;
+        assert_eq!(dials.load(Ordering::SeqCst), 0, "unknown peer must not be dialled: {err:?}");
+        assert_eq!(err, Err(PeerError::Refused));
+
+        // 4. Case (d): this server itself is told it was removed (own.removed = true while
+        // own.list still contains peer C with an address). In-flight ask must dial nothing, and
+        // say_facts must publish nothing.
+        let (c, _) = Identity::generate().unwrap();
+        let c_id = c.id().0;
+        add_member(&core, &c, vec![format!("wss://{at}")]);
+        let peer_c = make_peer(&core, &c_id, c.public(), Some(at));
+        core.set_bound(vec![at]);
+        let counter_before = core.with(|own| own.list.server(&own.me().0).map(|s| s.facts.counter)).flatten().unwrap();
+        core.told_removed();
+        let err = ask(&core, &peer_c, Request::get("/mesh/v1/changes", vec![], SMALL, QUICK)).await;
+        assert_eq!(dials.load(Ordering::SeqCst), 0, "must not dial any peer after this server was removed: {err:?}");
+        assert_eq!(err, Err(PeerError::Refused));
+
+        // Even if name changes locally after told_removed, say_facts must not publish new facts.
+        let _ = core.change(|own| {
+            own.name = Some("Renamed After Removal".into());
+            Ok::<_, std::convert::Infallible>(((), vec![]))
+        });
+        core.set_bound(vec![]);
+        core.say_facts();
+        let counter_after = core.with(|own| own.list.server(&own.me().0).map(|s| s.facts.counter)).flatten().unwrap();
+        assert_eq!(counter_after, counter_before, "say_facts must not publish after this server was removed");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn removal_cancels_active_ask_and_clears_heard_good() {
+        let (_dir, core) = test_core("cancel").await;
+        // Listener 1 accepts and holds the socket open until released; listener 2 must never be dialled.
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at1 = listener1.local_addr().unwrap();
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let t1 = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener1.accept().await {
+                let _ = connected_tx.send(());
+                let _ = hold_rx.await;
+            }
+        });
+        let (at2, dials2, t2) = dial_counter().await;
+
+        let (b, _) = Identity::generate().unwrap();
+        let b_id = b.id().0;
+        add_member(&core, &b, vec![format!("wss://{at1}"), format!("wss://{at2}")]);
+        let peer_b = make_peer(&core, &b_id, b.public(), Some(at1));
+        let dummy = tokio::spawn(std::future::pending::<()>());
+        core.table.lock().insert(b_id.clone(), (peer_b.clone(), Task(dummy.abort_handle())));
+
+        // Capture LastWord before removal, as Core::remove_server does.
+        let last = core.table.last_word(&b_id).expect("last word before removal");
+        assert_eq!(last.1, Some(at1));
+
+        // Start an in-flight ask to B; once it connects to listener 1, remove B.
+        let ask_core = core.clone();
+        let ask_peer = peer_b.clone();
+        let in_flight = tokio::spawn(async move {
+            ask(&ask_core, &ask_peer, Request::get("/mesh/v1/changes", vec![], SMALL, QUICK)).await
+        });
+        connected_rx.await.unwrap();
+
+        let _ = core.change(|own| {
+            let me = own.identity.clone();
+            let gone = own.list.remove_cascading(&me, &b_id, now_ms());
+            Ok::<_, std::convert::Infallible>(((), gone))
+        });
+
+        // Reconcile dropped B and cleared heard().good on the Peer, while LastWord kept at1.
+        assert!(core.table.get(&b_id).is_none());
+        assert_eq!(peer_b.heard().good, None);
+        assert_eq!(last.1, Some(at1));
+
+        // The in-flight ask ends immediately with Refused without dialling listener 2.
+        let res = tokio::time::timeout(Duration::from_secs(2), in_flight).await.unwrap().unwrap();
+        assert_eq!(res, Err(PeerError::Refused));
+        assert_eq!(dials2.load(Ordering::SeqCst), 0, "second address must not be dialled after removal");
+
+        t1.abort();
+        t2.abort();
     }
 }

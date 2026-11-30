@@ -31,6 +31,13 @@ impl Layout {
     }
 }
 
+impl Layout {
+    /// The Feed's reading layout: an issue set to be read, a size up and a measure wider.
+    pub fn feed(self) -> ReaderLook {
+        ReaderLook { title: TextStyle::new(28.0, 600.0).lh(35.0).tracking(-0.3), body: TextStyle::new(17.0, 400.0).lh(28.0), measure: 600.0, top: 28.0, ..self.reader() }
+    }
+}
+
 /// How the layout sets a conversation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReaderLook {

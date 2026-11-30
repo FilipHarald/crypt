@@ -152,11 +152,11 @@ fn this_mac<S: Host>(k: &Kit, mac: &MacState) -> El {
     c = c.child(setting(k, "notify", "New mail", mac_segments::<S, Notify>(k, "New mail", &Notify::ALL, mac.prefs.notify, Notify::name, MacChange::Notify)));
     #[cfg(target_os = "macos")]
     if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
-        c = c.child(mac_note::<S>(k, "notify-off", "Notifications for Inbox are off in System Settings.", Some(("Open System Settings", MacChange::OpenNotificationSettings))));
+        c = c.child(mac_note::<S>(k, "notify-off", "Notifications for Crypt are off in System Settings.", Some(("Open System Settings", MacChange::OpenNotificationSettings))));
     }
     #[cfg(target_os = "windows")]
     if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
-        c = c.child(mac_note::<S>(k, "notify-off", "Notifications for Inbox are off in Windows Settings.", Some(("Open Settings", MacChange::OpenNotificationSettings))));
+        c = c.child(mac_note::<S>(k, "notify-off", "Notifications for Crypt are off in Windows Settings.", Some(("Open Settings", MacChange::OpenNotificationSettings))));
     }
     #[cfg(target_os = "linux")]
     if matches!(mac.permission, Permission::Refused | Permission::Unavailable) && mac.prefs.notify != Notify::Off {
@@ -171,19 +171,23 @@ fn this_mac<S: Host>(k: &Kit, mac: &MacState) -> El {
         c = c.child(setting(k, "login", "Open at login", mac_segments::<S, bool>(k, "Open at login", &[true, false], on, |on| if on { "On" } else { "Off" }, MacChange::Login)));
         #[cfg(target_os = "macos")]
         if mac.login == LoginItem::NeedsApproval {
-            c = c.child(mac_note::<S>(k, "login-approve", "To open at login, allow Inbox in System Settings › Login Items.", Some(("Open Login Items", MacChange::OpenLoginItems))));
+            c = c.child(mac_note::<S>(k, "login-approve", "To open at login, allow Crypt in System Settings › Login Items.", Some(("Open Login Items", MacChange::OpenLoginItems))));
         } else if mac.login_error.is_some() {
             // The system's own reason (logged by native/) reads as code; what to do is the same.
-            c = c.child(mac_note::<S>(k, "login-error", "Inbox couldn't be set to open at login. Allow it in System Settings › Login Items.", Some(("Open Login Items", MacChange::OpenLoginItems))));
+            c = c.child(mac_note::<S>(k, "login-error", "Crypt couldn't be set to open at login. Allow it in System Settings › Login Items.", Some(("Open Login Items", MacChange::OpenLoginItems))));
         }
         #[cfg(target_os = "windows")]
         if mac.login_error.is_some() {
-            c = c.child(mac_note::<S>(k, "login-error", "Inbox couldn't be set to open at login.", Some(("Open Startup Apps", MacChange::OpenLoginItems))));
+            c = c.child(mac_note::<S>(k, "login-error", "Crypt couldn't be set to open at login.", Some(("Open Startup Apps", MacChange::OpenLoginItems))));
         }
         #[cfg(target_os = "linux")]
         if mac.login_error.is_some() {
-            c = c.child(mac_note::<S>(k, "login-error", "Inbox couldn't update its autostart entry.", None));
+            c = c.child(mac_note::<S>(k, "login-error", "Crypt couldn't update its autostart entry.", None));
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(control) = mail_links::<S>(k, &mac.mail_links) {
+        c = c.child(setting(k, "mail-links", "Email links", control));
     }
     c
 }
@@ -300,13 +304,14 @@ fn preview(k: &Kit) -> El {
 
 /// Mounts the settings sheet (or the add account form in its place) in `layer` while it's
 /// open; `width` and `height` are the window's.
-pub fn settings_dialog<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, mac: &MacState, composer: &crate::compose::Composer, remote: &crate::remote::Remote, servers: &crate::servers::Servers, width: f32, height: f32, layer: &mut Vec<El>) {
+pub fn settings_dialog<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, mac: &MacState, composer: &crate::compose::Composer, remote: &crate::remote::Remote, servers: &crate::servers::Servers, width: f32, height: f32, layer: &mut Vec<El>, agents: &crate::agents::Agents) {
     let sheet_w = (width - 32.0).min(SHEET_W);
     let (title, body, settings) = match mail.overlay() {
         Overlay::Settings if remote.page && let Some(j) = &servers.joining => (crate::parts::servers::joining_title(j), crate::parts::servers::joining::<S>(k, mail, servers, j), j.preview.is_some()),
         Overlay::Settings if remote.page => (crate::parts::remote::page_name().to_owned(), crate::parts::remote::page::<S>(k, mail, remote, servers, mac), true),
-        Overlay::Settings => ("Settings".to_owned(), settings_body::<S>(k, mail, accounts, composer, mac, remote, sheet_w), true),
+        Overlay::Settings => ("Settings".to_owned(), settings_body::<S>(k, mail, accounts, composer, mac, remote, sheet_w, agents), true),
         Overlay::AddAccount { .. } => (accounts::form_title(accounts), accounts::form::<S>(k, accounts), false),
+        Overlay::Rule { .. } => (crate::parts::rules::title(mail), crate::parts::rules::sheet::<S>(k, mail, height), false),
         _ => return,
     };
     sheet::<S>(k, &title, body, settings, *mail.overlay() == Overlay::Settings && remote.page, height, layer);
@@ -367,7 +372,8 @@ pub fn delete_label_dialog<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &m
 /// each (sign-in clients, the addresses they send from and those addresses' signatures), then
 /// this Mac's notifications and badge, then how it looks, the inbox's bundles, and the senders
 /// whose images show.
-fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &crate::compose::Composer, mac: &MacState, remote: &crate::remote::Remote, sheet_w: f32) -> El {
+#[allow(clippy::too_many_arguments)]
+fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &crate::compose::Composer, mac: &MacState, remote: &crate::remote::Remote, sheet_w: f32, agents: &crate::agents::Agents) -> El {
     let i = theme::ink(k.dark);
     let view = mail.view();
     let spec = view.spec;
@@ -376,6 +382,7 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     let mut body = col().key("settings-body").w_full().pt(8.0).pb(16.0);
     body = body.child(heading(k, "accounts-heading", "Accounts")).child(accounts::section::<S>(k, mail, accounts, sheet_w)).children(folder_roles::<S>(k, mail));
     body = body.children(signatures::<S>(k, mail, composer));
+    body = body.child(crate::parts::snippets::section::<S>(k, mail, composer));
     body = body.child(row().key("accounts-rule").w_full().px(24.0).pt(10.0).pb(6.0).child(el().w_full().h(1.0).fill(i.rule)).a11y_hidden());
     if !cfg!(target_arch = "wasm32") {
         body = body.child(this_mac::<S>(k, mac));
@@ -389,6 +396,9 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     // password and verdicts are here).
     if !cfg!(target_arch = "wasm32") {
         body = body.child(crate::parts::opencode::section::<S>(k, mail));
+    }
+    if !cfg!(target_arch = "wasm32") && remote.available {
+        body = body.child(crate::parts::agents::section::<S>(k, mail, agents));
     }
     body = body.child(heading(k, "appearance-heading", "Appearance")).child(row().w_full().px(24.0).pt(6.0).pb(6.0).child(preview(k)));
     body = body.child(setting(k, "mode", "Mode", segments::<S, Appearance>(k, "Mode", &Appearance::ALL, settings.appearance, Appearance::name, Event::SetAppearance)));
@@ -405,9 +415,14 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
         let on = mail.bundles();
         let choice = segments::<S, bool>(k, "Bundles", &[false, true], on, |b| if b { "On" } else { "Off" }, Event::SetBundles);
         body = body.child(heading(k, "inbox-heading", "Inbox")).child(setting(k, "bundles", "Bundles", choice));
+        let label = crate::parts::glance::DONE_AFTER_COPY;
+        let codes = segments::<S, bool>(k, label, &[false, true], crate::mail::smart::done_after_copy(), crate::parts::glance::done_after_copy_word, |b| Event::Glance(crate::mail::smart::Act::DoneAfterCopy(b)));
+        body = body.child(setting(k, "codes-done", label, codes));
     }
+    body = body.child(crate::parts::rules::section::<S>(k, mail));
 
     body = body.children(images::<S>(k, composer));
+    body = body.children(crate::parts::quiet::blocked::<S>(k, mail));
     if cfg!(target_arch = "wasm32") {
         body = body.child(crate::parts::remote::sign_out::<S>(k, remote));
     }
@@ -687,8 +702,15 @@ fn close_button<S: Host>(k: &Kit) -> El {
     k.interactive(b)
 }
 
-/// Escape, a click outside or Close: answers an open "Remove account?" first, then closes (4N3).
+/// Escape, a click outside or Close: answers an open "Remove account?" or a rule's Delete
+/// confirm first, then closes (4N3).
 fn close_sheet<S: Host>(s: &mut S) {
+    // The sheet's modal takes Escape before the app's keys do, so the rule sheet's own Escape
+    // (`Overlay::Rule` in commands.rs) never runs: its Delete confirm shrinks back here.
+    if matches!(s.mail().overlay(), Overlay::Rule { .. }) && s.mail().rules().sheet.as_ref().is_some_and(|x| x.confirm) {
+        s.send_quiet(Event::Rule(crate::mail::rules::Act::AskDelete(false)));
+        return;
+    }
     if !s.cancel_remove() && !s.remote_back() {
         s.send_quiet(Event::CloseOverlay);
     }
@@ -709,12 +731,16 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
                 .gap(6.0)
                 .center_y()
                 .children(page.then(|| {
+                    // A finger's target on a phone's width, grown around the glyph: it and the
+                    // title stay where they are.
+                    let grow = if theme::frame::touch() { theme::frame::target() - 30.0 } else { 0.0 };
                     let back = row()
                         .key("settings-back")
                         .role("button")
                         .label("Back")
-                        .size(30.0, 30.0)
-                        .ml(-10.0)
+                        .size(30.0 + grow, 30.0 + grow)
+                        .ml(-10.0 - grow / 2.0)
+                        .mr(-grow / 2.0)
                         .center()
                         .radius(8.0)
                         .focusable(true)
@@ -752,14 +778,49 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
         // The sheet shows whole in one frame and goes in one; only the scrim under it fades,
         // so its text is never drawn through the page's (appearance 14).
         .transition(rune::Transition::none())
-        // Its content too: rows, and Settings and Add account taking each other's place.
-        .instant_changes()
+        // Its height springs when Settings and Add account take each other's place; what it
+        // holds lands at once (rows, the two pages), so no text fades through text.
+        .token_motion(k.motion.disclosure)
         .modal(true, close_sheet::<S>)
         .modal_click_outside(true)
-        .child(head)
-        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
-        .child(scroll.transition(rune::Transition::none()));
+        .child(head.transition(rune::Transition::none()).instant_changes())
+        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden().transition(rune::Transition::none()))
+        .child(scroll.transition(rune::Transition::none()).instant_changes());
     let panel = k.elevate(panel, &k.elevation.overlay);
     layer.push(el().key("settings-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
     layer.push(col().key("settings-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
+}
+
+/// Email links: which app opens them, and the way to make it Inbox (the system asks the person
+/// to confirm). Nothing until the system says.
+#[cfg(target_os = "macos")]
+fn mail_links<S: Host>(k: &Kit, links: &inbox_mac::MailLinks) -> Option<El> {
+    use inbox_mac::MailLinks;
+    let i = theme::ink(k.dark);
+    let (line, other) = match links {
+        MailLinks::Unknown => return None,
+        MailLinks::Inbox => ("Open in Crypt".to_owned(), false),
+        MailLinks::Other(app) => (format!("Open in {app}"), true),
+    };
+    // Named as its setting, as the segmented controls are: `setting` keeps its label from VoiceOver.
+    let mut r = row().role("group").label("Email links".to_owned()).gap(12.0).center_y().child(text(line).font(ty::UI).color(i.muted));
+    if other {
+        let label = "Use Crypt";
+        let b = row()
+            .key("mail-links-use")
+            .role("button")
+            .label(label.to_owned())
+            .h(30.0)
+            .px(10.0)
+            .center_y()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(label.to_owned()).font(ty::UI).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.set_mac(MacChange::UseForMailLinks, tx));
+        r = r.child(k.interactive(b));
+    }
+    Some(r)
 }

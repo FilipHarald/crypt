@@ -28,6 +28,15 @@ mod unreadable;
 mod microsoft;
 mod invites;
 mod opencode;
+mod sending;
+mod followup;
+mod quiet;
+mod know;
+mod write;
+mod chips;
+mod autopilot;
+mod unsub_agent;
+mod screener;
 use super::*;
 use inbox_source::{self as s, Source};
 use inbox_store::{ImapAccount, Store};
@@ -68,6 +77,11 @@ pub(super) enum Push {
     },
     CheckStep {
         command: Command,
+        reply: oneshot::Sender<Result<Answer>>,
+    },
+    /// The send check Inbox runs by itself: its message frozen to the account's own address.
+    AutoCheck {
+        account: String,
         reply: oneshot::Sender<Result<Answer>>,
     },
     Claim {
@@ -140,8 +154,12 @@ struct Prepared {
     input: ImapInput,
     discovery: s::Discovery,
     caps: String,
+    /// Its outgoing server, tested with it (sending.rs: kept as the account is).
+    smtp: Option<Tested>,
     expires: Instant,
 }
+/// An outgoing server tested as an account is added: its settings and its SIZE.
+type Tested = (inbox_store::submission::SmtpSettings, Option<u64>);
 /// One thread call's messages: each entry and its parts, or why it couldn't be made.
 type ThreadParts = Vec<(String, std::result::Result<Vec<s::FetchedPart>, s::SourceError>)>;
 enum Done {
@@ -202,6 +220,17 @@ enum Done {
     FinishedCheck {
         request: u64,
         result: Result<Answer>,
+    },
+    /// The send check Inbox ran by itself (sending.rs).
+    AutoCheck {
+        a: String,
+        result: Result<Answer>,
+    },
+    /// An IMAP account's outgoing server, set up by itself: what it is and its SIZE.
+    SmtpSetUp {
+        a: String,
+        epoch: u64,
+        result: Result<(inbox_store::submission::SmtpSettings, Option<u64>)>,
     },
     /// An IMAP batch done (each message's outcome) or failed.
     ImapBatch {
@@ -264,6 +293,18 @@ enum Done {
         epoch: u64,
         result: Result<batch::Sorted>,
     },
+    /// A question's answer as the model wrote it (know.rs): its reply, None when it gave none.
+    Asked {
+        id: u64,
+        asked: inbox_api::know::Asked,
+        reply: Option<String>,
+    },
+    /// Search's words as the model read them, checked (know.rs).
+    Interpreted {
+        id: u64,
+        text: String,
+        query: Option<String>,
+    },
     /// Settings › OpenCode: a connection attempt's answer (the model list, or why not).
     OpenCodeConnected {
         id: u64,
@@ -271,6 +312,11 @@ enum Done {
         /// The address and password were typed (another server), not this Mac's own.
         typed: bool,
         result: std::result::Result<(opencode::Client, Vec<OpenCodeModel>), opencode::Failed>,
+    },
+    ImapSnoozeFolder {
+        a: String,
+        epoch: u64,
+        result: Result<(Option<s::Discovery>, Vec<s::WritableFolder>)>,
     },
     /// A Gmail label change done (or failed) at the provider.
     Label {
@@ -398,7 +444,7 @@ enum Done {
         mode: DialMode,
         public: bool,
         input: ImapInput,
-        result: Result<(s::Discovery, String)>,
+        result: Result<(s::Discovery, String, Option<Tested>)>,
     },
     Password {
         id: u64,
@@ -439,6 +485,20 @@ enum Done {
         job: attach::Job,
         result: Result<attach::Fetched>,
     },
+    RuleRead {
+        id: u64,
+        generation: u64,
+        local: rules::Reading,
+        merged: Option<rules::Reading>,
+    },
+    /// An unsubscribe OpenCode's agent finished (worker/unsub_agent.rs).
+    UnsubscribedAgent {
+        id: u64,
+        a: String,
+        message: String,
+        run: unsub_agent::Run,
+        result: Result<unsub_agent::Outcome>,
+    },
 }
 enum Bodies {
     PrefetchLimit,
@@ -469,6 +529,8 @@ struct Worker {
     sending: Arc<std::sync::Mutex<BTreeMap<i64, outfiles::Sending>>>,
     /// Sends under way, with their account: whether any of the message may have left.
     sendoffs: BTreeMap<i64, (String, submission::Sendoff)>,
+    /// Sending switched on by itself: each account's send check (sending.rs).
+    send_setup: sending::Setup,
     /// Gmail accounts whose has:attachment scan is running.
     /// The has:attachment scans under way, by account (cancelled when the account is fetched elsewhere).
     scanning: BTreeMap<String, tokio::task::AbortHandle>,
@@ -661,7 +723,7 @@ attach::clean_partial(&o.profile);
     if o.automatic_sync&&!fixture&&let Ok((named,_))=inbox_store::plan::credential_handles(&o.profile){for h in named{secrets::tag(&h,true);}}
     }
     store.init_local_journal()?;
-    let(push,incoming)=mpsc::channel(4);let mut w=Worker{out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta::default()),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
+    let(push,incoming)=mpsc::channel(4);let mut w=Worker{out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta::default()),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
       jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
@@ -714,7 +776,10 @@ attach::clean_partial(&o.profile);
     w.launch_check();
     w.resume_drafts();
     crate::log::ok_or_note("check messages", w.tidy_checks());
+    // Accounts that can send but never passed the send check: checked now, quietly.
+    w.send_setup_soon();
 
+    let mut autopilot_due=Instant::now();
     loop {if *stop.borrow(){break;}
       if w.peers.is_some(){w.mesh_look();}
       // The day tally follows the zone: after travel or a daylight-saving change, its days are
@@ -727,7 +792,7 @@ attach::clean_partial(&o.profile);
       let mut send_due=None;
       if w.auto && w.path!=NetworkPath::Offline{
           for(a,s) in &w.accounts{if !s.writing && s.state!=SyncState::SignInNeeded
-              && let Some(t)=w.store.next_hold(a)?{
+              && let Some(t)=w.store.next_hold(a,!w.awaits_check(a))?{
                   let at=Instant::now()+Duration::from_millis((t-submission::now()).clamp(0,10_000) as u64);
                   let at=if matches!(s.state,SyncState::Retry{..}) {at.max(s.due)}else{at};
                   if send_due.as_ref().is_none_or(|(prev,_):&(Instant,String)|at<*prev){send_due=Some((at,a.clone()));}
@@ -764,7 +829,7 @@ attach::clean_partial(&o.profile);
         _=tokio::time::sleep_until(open_due.unwrap_or_else(Instant::now).into()),if open_due.is_some()=>w.open_turn(None,false).await,
         ask=roles::turn(&mut asks,w.roles_due()),if w.peers.is_some()=>w.mesh_turn(ask),
         _=stop.changed()=>break,
-        _=tokio::time::sleep(Duration::from_secs(60))=>{},
+        _=tokio::time::sleep_until(autopilot_due.into())=>{w.autopilot_turn();autopilot_due=Instant::now()+Duration::from_secs(60);},
         req=commands.recv()=>if let Some((id,c,asker,key))=req{w.last_command=Instant::now();if key.is_some_and(|k|w.request_seen(id,k)){}else if let Err(f)=w.command(id,c,asker).await{w.reply(id,Err(f));}}else{break;},
         p=incoming.recv()=>if let Some(p)=p{match p{Push::CheckStep{command,reply}=>{
           let id=w.step_id;w.step_id+=1;w.check_steps.lock().unwrap_or_else(|p|p.into_inner()).insert(id,reply);
@@ -775,6 +840,7 @@ attach::clean_partial(&o.profile);
           for a in due{if w.accounts.values().filter(|s|s.job.is_some()).count()>=4{break;}
           if let Err(f)=w.start_sync(&a,None,None){w.sync_end(&a,Err(f));}}}
       }
+      w.send_setup_tick();
       for change in w.store.take_outgoing_changes()?{if outgoing.send(change).is_ok(){(w.wake)()}}
       if !w.compacted && w.last_command.elapsed()>=Duration::from_secs(60){w.idle_compact();}
       // Damage met in this session (by a read or the worker): repaired now, once a session.
@@ -838,15 +904,19 @@ impl Worker {
         crate::log::ok_or_note("change not announced", self.changed(vec![], vec![], true, false, false, false));
     }
     fn reply(&self, id: u64, r: Result<Answer>) {
-        // Every draft answered says where it is saved.
+        // Every draft answered says where it is saved; one already gone out keeps SentElsewhere.
         let r = r.map(|a| match a {
             Answer::Draft(mut d) => {
-                d.server = self.draft_server(&d);
+                if d.server != DraftServer::SentElsewhere {
+                    d.server = self.draft_server(&d);
+                }
                 d.other_version = self.draft_other(&d.id);
                 Answer::Draft(d)
             }
             Answer::Attached { attachment, mut draft } => {
-                draft.server = self.draft_server(&draft);
+                if draft.server != DraftServer::SentElsewhere {
+                    draft.server = self.draft_server(&draft);
+                }
                 draft.other_version = self.draft_other(&draft.id);
                 Answer::Attached { attachment, draft }
             }
@@ -936,6 +1006,10 @@ impl Worker {
             keys.clear();
             whole = true;
         }
+        if directory {
+            // An account, its sign-in or its server changed: sending may be checked now.
+            self.send_setup_soon();
+        }
         self.revision = self.store.version()?;
         self.notice(Notice::Changed {
             revision: self.revision,
@@ -971,6 +1045,8 @@ impl Worker {
             ("held" | "uncertain" | "unconfirmed", _) if self.path == NetworkPath::Offline => Some(Waiting { reason: "offline", next_try_ms: None }),
             ("held" | "uncertain" | "unconfirmed", Some(t)) => Some(Waiting { reason: kind(t), next_try_ms: t.next_attempt_ms }),
             ("uncertain" | "unconfirmed", None) => Some(Waiting { reason: "checking", next_try_ms: None }),
+            // Its account's send check hasn't passed yet: it goes once it has (sending.rs).
+            ("held", None) if self.awaits_check(&o.account) => Some(Waiting { reason: "sendCheck", next_try_ms: self.check_retry_ms(&o.account) }),
             // Due and the account is fine: it goes on the next turn of the worker, where automatic
             // sync runs (the app); elsewhere only DriveOutgoing sends it.
             ("held", None) if self.auto => Some(Waiting { reason: "held", next_try_ms: Some(now) }),
@@ -1246,7 +1322,7 @@ impl Worker {
                         return Ok(());
                     }
                 }
-                Answer::Submission(self.begin_send_check(&a, &b, reply)?)
+                Answer::Submission(self.begin_send_check(&a, &b, reply, false)?)
             }
             Command::ConfirmSendCheck(op) => {
                 self.confirm_send_check(id, op)?;
@@ -1344,6 +1420,11 @@ impl Worker {
             }
             Command::OpenCodeStatus => Answer::OpenCode(self.open_status()),
             Command::SetOpenCodeModel { provider, id: model } => return self.open_model(&provider, &model).map(|a| self.reply(id, Ok(a))),
+            Command::Know(k) => return self.know(id, k),
+            Command::WriteDraft { account, conversation, message, to, draft, instruction, signature } => {
+                return self.write_draft(id, write::Ask { account, conversation, message, to, draft, instruction, signature });
+            }
+            Command::SuggestReplies { account, conversation } => return self.suggest_replies(id, account, conversation),
             Command::AttachBytes { draft, name, mime, bytes, id: Some(file) } => {
                 self.attach_bytes_as(id, &file, &draft, name, mime, bytes)?;
                 return Ok(());
@@ -1487,11 +1568,15 @@ impl Worker {
             }
             Command::Unsubscribe { key, message, how } => {
                 let a = key.account.clone();
-                if !self.store.send_enabled(&a)? {
+                if how != UnsubscribeHow::Agent && !self.store.send_enabled(&a)? {
                     return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "sendCheckRequired")));
                 }
                 let u = self.store.unsubscribe(&a, &message)?.ok_or(Fault::Invalid)?;
                 match how {
+                    UnsubscribeHow::Agent => {
+                        self.unsub_agent(id, a, message, &u)?;
+                        return Ok(());
+                    }
                     UnsubscribeHow::OneClick => {
                         if !u.one_click {
                             return Err(Fault::Invalid);
@@ -1535,6 +1620,19 @@ impl Worker {
                         Answer::Submission(self.explained(o))
                     }
                 }
+            }
+            // Cleanup's keep and the screener's yes and no (inbox_store::senders): kept here, and
+            // the lists read again.
+            // Answered by the read pool (read.rs); here only if asked of the worker itself.
+            Command::SenderGroups => Answer::SenderGroups(self.store.sender_groups(200)?),
+            Command::ScreenedSenders => self.screener_senders()?,
+            Command::NewMail { after, limit } => crate::read::new_mail(&self.store, after, limit)?,
+            Command::Screener { on } => self.screener_set(on)?,
+            Command::SenderChoice { account, sender, choice } => {
+                self.store.set_sender_choice(&account, &sender.trim().to_ascii_lowercase(), choice, submission::now())?;
+                self.screener_decided(&account, &sender, choice)?;
+                self.changed(vec![account], vec![], false, true, false, false)?;
+                Answer::Configured
             }
             Command::SetMailboxRole { account, role, mailbox } => {
                 let a = self.account_id(&account)?;
@@ -1669,8 +1767,8 @@ impl Worker {
             | Command::Search(_)
             | Command::SearchMail { .. }
             | Command::Locate(_)
-            | Command::NewMail { .. }
-            | Command::DraftRows { .. } => {
+            | Command::DraftRows { .. }
+            | Command::Files { .. } => {
                 return Err(Fault::Invalid);
             }
             Command::Open {
@@ -1924,6 +2022,12 @@ impl Worker {
             Command::SendLater { id: draft, revision, at_ms } => self.send_later(&draft, revision, at_ms)?,
             Command::Reschedule { op, at_ms } => self.reschedule(op, at_ms)?,
             Command::LaterNow => Answer::Count(self.later_tick()?),
+            Command::FollowUp { target, until_ms } => self.follow_up(target, until_ms)?,
+            Command::Unfollow(target) => self.unfollow(target)?,
+            Command::FollowUps(account) => self.follow_ups(account)?,
+            Command::Mute { key, on } => self.mute(key, on)?,
+            Command::Block { address, name, on, from } => self.block(address, name, on, from)?,
+            Command::Quiet => self.quiet_list()?,
             Command::AdoptClientNow { account } => {
                 self.adopt_now(id, &account)?;
                 return Ok(());
@@ -2010,7 +2114,9 @@ impl Worker {
                     .remove(&ticket)
                     .filter(|p| p.expires > Instant::now())
                     .ok_or(Fault::Stale)?;
+                let a = p.discovery.account.clone();
                 self.save(p.input, p.discovery, p.caps, p.public)?;
+                self.smtp_with_add(&a, p.smtp);
                 self.note_sign_in("imap", &Ok(Answer::Connected));
                 Answer::Connected
             }
@@ -2349,6 +2455,8 @@ impl Worker {
                 inverses.first().copied().map_or(Answer::Undone, Answer::Action)
             }
             Command::UndoMail(op) => {
+                // A mute or a block made with it goes with it (worker/quiet.rs).
+                self.quiet_undone(op);
                 let jobs = self.store.receipt(op)?;
                 self.require_mail_writes(&jobs[0].a)?;
                 let inv = self
@@ -2432,6 +2540,9 @@ impl Worker {
             Command::Hydrate { key, message } => {
                 self.hydrate(id, key, message)?;
                 return Ok(());
+            }
+            c @ (Command::Rules | Command::PutRule(_) | Command::DeleteRule(_) | Command::DryRunRule(_) | Command::RunRule(_) | Command::UndoRuleRun(_) | Command::ReadRule(_)) => {
+                return self.autopilot_command(id, c);
             }
         };
         // A draft changed: saved to the account after its quiet.
@@ -2548,6 +2659,10 @@ impl Worker {
         }
         let key = self.account_key("imap", &input.name)?;
         let fixture = self.fixture;
+        // Its outgoing server, as its discovery named it: tested with the same sign-in as the
+        // account is added, on its own server only, so that it can send once it is here. Another
+        // device's add leaves it to Settings (the person at this computer decides).
+        let smtp = input.smtp.clone().filter(|h| add && !public && submission::same_server(&h.host, &input.host) && (!fixture || source_imap::loopback(&h.host)));
         self.jobs.spawn(async move {
             let mut config = Config {
                 name: key,
@@ -2575,7 +2690,30 @@ impl Worker {
                 } else if Self::mailbox_address(&input.user) {
                     d.identity.endpoint = Some(input.user.clone());
                 }
-                Ok((d, source.capabilities().join(" ")))
+                let sent = d.collections.iter().find(|c| c.role == s::Role::Sent).map(|c| c.key.clone());
+                let tested = match (smtp, sent) {
+                    (Some(h), Some(sent)) => {
+                        let settings = inbox_store::submission::SmtpSettings { host: h.host, port: h.port, starttls: matches!(h.tls, Tls::Starttls), user: input.user.clone(), credential: None, sent, append: false };
+                        let tried = async {
+                            let client = source_imap::smtp::Smtp::new(&settings.host, settings.port, settings.starttls, &settings.user, &input.password, input.test_ca.as_deref(), fixture, false, None)?;
+                            client.test().await?;
+                            let size = client.size_limit().await.ok().flatten();
+                            source.validate_sent(&settings.sent, false).await?;
+                            Ok::<_, Fault>(size)
+                        }
+                        .await;
+                        match tried {
+                            Ok(size) => Some((settings, size)),
+                            Err(f) => {
+                                // Set up again after the add (sending.rs), and said if it fails then.
+                                crate::log::note("send check", format!("{}: its outgoing server didn't answer as it was added ({f:?})", input.name));
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                Ok((d, source.capabilities().join(" "), tested))
             }
             .await;
             Done::Dial {
@@ -2636,7 +2774,11 @@ impl Worker {
         });
         Ok(())
     }
-    fn save(&mut self, i: ImapInput, d: s::Discovery, caps: String, public: bool) -> Result<()> {
+    fn save(&mut self, mut i: ImapInput, d: s::Discovery, caps: String, public: bool) -> Result<()> {
+        // Its outgoing server, as its discovery named it: set up as soon as it is kept (sending.rs).
+        if let Some(h) = i.smtp.take() {
+            self.send_setup.hints.insert(i.name.clone(), h);
+        }
         if self
             .store
             .imap_accounts()?
@@ -2702,7 +2844,7 @@ impl Worker {
         if self.accounts.values().filter(|w| w.job.is_some()).count() >= 4 {
             return Err(Fault::Full);
         }
-        if let Some(op) = self.store.next_submission(a, submission::now())? {
+        if let Some(op) = self.store.next_submission(a, submission::now(), !self.awaits_check(a))? {
             return self.start_delivery(op, id, page_limit, false, false);
         }
         // What was frozen here is sent from here; the rest is the lead's.
@@ -2963,6 +3105,10 @@ impl Worker {
     async fn push_page(&mut self, p: Push) {
         match p {
             Push::CheckStep { .. } => unreachable!("handled by owner loop"),
+            Push::AutoCheck { account, reply } => {
+                // Nothing to do if the check has gone: its job was cancelled.
+                let _unheard = reply.send(self.begin_auto_check(&account));
+            }
             // The loop repairs (it checks DAMAGED after every turn); this only wakes it.
             Push::Damaged => {}
             Push::Witnesses { pairs, ack } => {
@@ -2997,6 +3143,7 @@ impl Worker {
                 if self.native_network {
                     crate::log::ok_or_note("set_network failed", self.set_network(path));
                 }
+                self.send_setup_soon();
             }
             Push::Fresh { scope, ack } => {
                 let _sent = ack.send(self.store.reset_fresh(Some(&scope)).map_err(Into::into));
@@ -3135,11 +3282,20 @@ impl Worker {
                     // answer. One that comes later is kept and never moves a row on screen.
                     // Only where this Mac fetches the account (P4's roles): a follower reads none
                     // of its new mail, and its lead's verdicts arrive with the feed.
+                    // New mail meets the person's rules first, OpenCode or not.
+                    if d.added > 0 {
+                        self.autopilot_turn();
+                    }
                     if fresh && self.fetches(&a) {
                         self.down.remove(&a);
                         self.warm(&a)?;
                         // The wait is for text on its way (the read-ahead just asked for it).
                         self.open_turn(self.reading_ahead(&a).then_some(opencode::ON_ARRIVAL), true).await;
+                    }
+                    // The screener holds a first-time sender's mail once it's filed (where this
+                    // Mac fetches the account, as above).
+                    if d.added > 0 && self.fetches(&a) {
+                        self.screen_turn();
                     }
                     if d.added + d.removed + d.flags + d.labels > 0 {
                         // The conversations are named (the launch sync's too), so a reader's
@@ -3225,6 +3381,7 @@ impl Worker {
             self.provider_answered(a);
         }
         if r.as_ref().is_ok_and(|complete| *complete) {
+            self.tidy_after_check(a);
             self.scan_attachments(a);
             if self.peers.is_some() {
                 self.read_to_its_end(a);
@@ -3309,7 +3466,7 @@ impl Worker {
                 let delay = if progressed { delay.min(Duration::from_secs(5)) } else { delay };
                 // A send waiting: at most 30 s between tries for as long as it waits (a long outage
                 // too: it goes within 30 s of the server's return, not on the sync backoff).
-                let sending = self.store.next_hold(a).ok().flatten().is_some();
+                let sending = self.store.next_hold(a, !self.send_setup.waits(a)).ok().flatten().is_some();
                 let delay = if sending { delay.min(Duration::from_secs(30)) } else { delay };
                 let delay = if let Some(secs) = f.retry_after() {
                     let seconds = secs.saturating_add(1);
@@ -3720,6 +3877,22 @@ impl Worker {
                 self.reply(id, r)
             }
             Done::OpenCodeConnected { id, generation, typed, result } => self.open_connected(id, generation, typed, result),
+            Done::Asked { id, asked, reply } => self.finish_asked(id, asked, reply),
+            Done::Interpreted { id, text, query } => self.reply(id, Ok(Answer::Know(inbox_api::know::KnowAnswer::Interpreted { text, query, read: true }))),
+            Done::ImapSnoozeFolder { a, epoch, result } => {
+                let r = result.and_then(|(catalog, folders)| {
+                    if self.accounts.get(&a).is_none_or(|w| w.epoch != epoch) || !self.store.policy_enabled(&a)? {
+                        return Err(Fault::Stale);
+                    }
+                    if let Some(d) = catalog {
+                        self.store.register(&d)?;
+                    }
+                    self.store.refresh_write_folders(&a, &folders)?;
+                    self.changed(vec![a.clone()], vec![], true, true, false, true)?;
+                    Ok(Answer::Configured)
+                });
+                self.snooze_label_made(&a, &r);
+            }
             Done::Label { id, a, job, result } => self.finish_label(id, a, job, result),
             Done::Batch { a, epoch, result } => self.finish_batch(a, epoch, result),
             Done::Scrubbed { ok } => self.finish_scrub(ok),
@@ -3761,7 +3934,7 @@ impl Worker {
                     self.store
                         .save_aliases(&account, &aliases, submission::now())?;
                     Ok(Answer::Submission(
-                        self.begin_send_check(&from, &to, reply)?,
+                        self.begin_send_check(&from, &to, reply, false)?,
                     ))
                 });
                 self.reply(id, r)
@@ -3778,6 +3951,8 @@ impl Worker {
                     .and_then(|(sent, inbox, mid, appended)| self.finish_check(op, &a, &b, epochs, sent, inbox, &mid, appended));
                 self.reply(id, r)
             }
+            Done::AutoCheck { a, result } => self.auto_check_done(a, result),
+            Done::SmtpSetUp { a, epoch, result } => self.smtp_set_up(a, epoch, result),
             Done::SmtpTest {
                 id,
                 a,
@@ -3964,9 +4139,11 @@ impl Worker {
                 input,
                 result,
             } => {
-                let r = result.and_then(|(d, c)| match mode {
+                let r = result.and_then(|(d, c, smtp)| match mode {
                     DialMode::Add => {
+                        let a = d.account.clone();
                         self.save(input, d, c, public)?;
+                        self.smtp_with_add(&a, smtp);
                         Ok(Answer::Connected)
                     }
                     DialMode::Test => Ok(Answer::Connected),
@@ -3983,6 +4160,7 @@ impl Worker {
                                 input,
                                 discovery: d,
                                 caps: c,
+                                smtp,
                                 expires: Instant::now() + Duration::from_secs(120),
                             },
                         );
@@ -4133,6 +4311,8 @@ impl Worker {
                     crate::log::ok_or_note("warm failed", self.warm(&key.account));
                 }
             }
+            Done::RuleRead { id, generation, local, merged } => self.finish_rule_read(id, generation, local, merged),
+            Done::UnsubscribedAgent { id, a, message, run, result } => self.unsub_agent_done(id, a, message, run, result),
         }
     }
 }

@@ -22,9 +22,12 @@ mod prefs;
 mod print;
 mod quicklook;
 mod session;
+mod status;
 mod watch;
+pub(crate) mod away;
 #[cfg(all(crypt_release, not(debug_assertions)))]
 mod update;
+pub(crate) mod forward_attachment;
 
 use std::time::Duration;
 
@@ -86,6 +89,8 @@ pub struct Native {
     /// The Dock badge and notification choices.
     pub(crate) prefs: Prefs,
     watch: watch::Watch,
+    /// The menu bar's item (the tray elsewhere): Important's unread count, its latest, New Message.
+    status: status::Status,
     /// The window coming back as it was left, and what was last kept of it.
     restore: session::Restore,
     kept: Session,
@@ -129,10 +134,14 @@ pub struct Native {
     login_error: Option<String>,
     /// Opening at login, as last read (`read_login`: the system is asked on a thread of its own).
     login: Option<inbox_mac::LoginItem>,
+    /// Which app opens email links, as last read (`read_mail_links`).
+    mail_links: Option<inbox_mac::MailLinks>,
     /// Settings were on screen, to read it again as they open.
     settings_seen: bool,
     #[cfg(all(crypt_release, not(debug_assertions)))]
     updates: update::Updates,
+    /// Originals being written for new messages (Forward as Attachment).
+    forwards: Vec<forward_attachment::Export>,
 }
 
 impl Native {
@@ -162,7 +171,7 @@ pub fn run() {
         poll: Some(poll),
         on_key: Some(app::on_key),
         families: ("Inter", "IBM Plex Mono"),
-        ..AppSpec::new("Inbox", FALLBACK_SIZE, app::init, shell::view)
+        ..AppSpec::new("Crypt", FALLBACK_SIZE, app::init, shell::view)
     };
     let app = rune::App::new(spec).font_url(crate::web::SANS).font_url(crate::web::MONO).on_ready(|_| crate::web::shown());
     let handle = app.handle();
@@ -186,12 +195,12 @@ pub fn run() {
             instance::Claim::Handed => return,
             instance::Claim::First(primary) => primary,
         };
-        inbox_mac::set_process_name("Inbox");
+        inbox_mac::set_process_name("Crypt");
         // Windows: the installer registered the app's identity (its AppUserModelID, and the
         // `inbox` scheme a toast's click opens); adopting it writes nothing.
         #[cfg(target_os = "windows")]
         {
-            let mut id = rune_mac::notify::Identity::new(APP_ID, "Inbox");
+            let mut id = rune_mac::notify::Identity::new(APP_ID, "Crypt");
             if inbox_platform::has_url_scheme_registered("inbox") {
                 id = id.activation("inbox");
             }
@@ -225,7 +234,7 @@ pub fn run() {
         on_key: Some(app::on_key),
         // The platform's own UI face (SF on macOS, Segoe UI on Windows), Inter where it has none.
         families: ("System Font, Inter", "ui-monospace, Inter"),
-        ..AppSpec::new("Inbox", size, app::init, shell::view)
+        ..AppSpec::new("Crypt", size, app::init, shell::view)
     };
     // Every layout draws its own 52 point band: macOS keeps its traffic lights in it, Windows
     // gets Rune's caption buttons at its end, Linux keeps the native frame.
@@ -236,8 +245,13 @@ pub fn run() {
         .standard_menus()
         .on_close(on_close)
         .on_quit(on_quit)
-        .on_open_url(open_url);
+        .on_open_url(open_url)
+        // A new message from anywhere (status.rs).
+        .global_shortcut(status::SHORTCUT, status::quick_compose);
     let handle = app.handle();
+    // The menu bar's item (the tray elsewhere) can show before the first frame: its picks come
+    // to the app's queue from the start (status.rs).
+    status::install(handle.clone());
     if let Some(primary) = primary {
         primary.serve(handle.clone());
     }
@@ -353,6 +367,7 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
     if s.native.login.is_none() || (settings && !s.native.settings_seen) {
         s.native.login.get_or_insert(inbox_mac::LoginItem::Unavailable);
         read_login(s, None);
+        read_mail_links(s);
     }
     s.native.settings_seen = settings;
     let title = menu::title(s);
@@ -452,8 +467,10 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
     }
     launch::tend(s, tx);
     watch::tend(s);
+    status::tend(s);
     print::tend(s, tx);
     menu::sync(s);
+    forward_attachment::tend(s);
 }
 
 /// A bundle's: "0.1.0 (1234) · abc1234" (the release version, the build number, the commit); a
@@ -511,6 +528,7 @@ pub(crate) fn foreground(s: &mut App, on: bool) {
         // Back from System Settings, perhaps, where the person allowed it.
         if on && *s.mail.overlay() == crate::mail::Overlay::Settings {
             read_login(s, None);
+            read_mail_links(s);
         }
     }
 }
@@ -525,6 +543,12 @@ pub(crate) fn print(s: &mut App) -> bool {
 /// An engine answer for the Mac side.
 pub(crate) fn answer(s: &mut App, id: u64, result: Result<inbox_api::Answer, inbox_api::Fault>) {
     if original::answer(s, id, &result) {
+        return;
+    }
+    if status::answer(s, id, &result) {
+        return;
+    }
+    if forward_attachment::answer(s, id, &result) {
         return;
     }
     watch::answer(s, id, result);
@@ -595,7 +619,14 @@ fn write_to(s: &mut App, m: mailto::Mailto, tx: &mut Tx) {
     }
     for (field, value) in [(Field::Subject, &m.subject), (Field::Body, &m.body)] {
         if !value.is_empty() {
-            s.compose_edit(field).replace_text(value.clone());
+            // The body keeps the signature block the new message began with, under the link's
+            // words: replacing the text would drop it.
+            let text = if field == Field::Body {
+                format!("{value}{}", s.composer.draft.as_ref().map_or("", |d| d.fields.signature.as_str()))
+            } else {
+                value.clone()
+            };
+            s.compose_edit(field).replace_text(text);
             s.compose_edited(field, tx);
         }
     }
@@ -667,10 +698,24 @@ fn read_login(s: &App, set: Option<bool>) {
 #[cfg(target_arch = "wasm32")]
 fn read_login(_: &App, _: Option<bool>) {}
 
+/// Which app opens email links is asked of the system on a thread of its own: at launch and as
+/// Settings open.
+#[cfg(target_os = "macos")]
+fn read_mail_links(s: &App) {
+    let Some(h) = s.native.handle.clone().filter(|_| !s.native.headless) else { return };
+    let _started = std::thread::Builder::new().name("inbox-mail-links".into()).spawn(move || {
+        let links = inbox_mac::mail_links();
+        h.update(move |s: &mut App, _: &mut Tx| s.native.mail_links = Some(links));
+    });
+}
+#[cfg(not(target_os = "macos"))]
+fn read_mail_links(_: &App) {}
+
 /// What Settings shows of the Mac choices.
 pub(crate) fn mac_state(s: &App) -> MacState {
     let login = s.native.login.unwrap_or(inbox_mac::LoginItem::Unavailable);
     MacState { prefs: s.native.prefs.clone(), permission: platform_permission(), login, login_error: s.native.login_error.clone(),
+        mail_links: s.native.mail_links.clone().unwrap_or(inbox_mac::MailLinks::Unknown),
         #[cfg(all(crypt_release, not(debug_assertions)))]
         update_label: s.native.updates.label(),
     }
@@ -705,6 +750,15 @@ pub(crate) fn mac_change(s: &mut App, change: MacChange, _tx: &mut Tx) {
             return inbox_mac::open_notification_settings();
             #[cfg(not(target_os = "macos"))]
             return inbox_platform::open_notification_settings();
+        }
+        MacChange::UseForMailLinks => {
+            #[cfg(target_os = "macos")]
+            if let Some(h) = s.native.handle.clone() {
+                inbox_mac::use_for_mail_links(move |links| {
+                    h.update(move |s: &mut App, _: &mut Tx| s.native.mail_links = Some(links));
+                });
+            }
+            return;
         }
     }
     s.save_mac();
@@ -797,4 +851,9 @@ fn frame_meter() -> impl FnMut(&rune::FrameEncoded) {
             (window, longest, drawn) = (None, 0.0, 0);
         }
     }
+}
+
+/// For a scene: which app opens email links, as the system would have answered.
+pub(crate) fn sample_mail_links(s: &mut App, links: inbox_mac::MailLinks) {
+    s.native.mail_links = Some(links);
 }

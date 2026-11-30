@@ -106,13 +106,15 @@ pub fn position(mail: &Mail) -> Option<(usize, usize)> {
 
 fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname: &str, delta: i32) -> El {
     let i = theme::ink(k.dark);
+    // A finger's target on a phone's width; the glyph stays its size.
+    let side = if theme::frame::touch() { theme::frame::target() } else { 30.0 };
     let b = row()
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
         .help(label.to_owned())
         .shortcut_hint(keyname.to_owned())
-        .size(30.0, 30.0)
+        .size(side, side)
         .center()
         .radius(8.0)
         .focusable(true)
@@ -154,7 +156,7 @@ pub fn back_glyph<S: Host>(k: &Kit, place: &str) -> El {
         .label(format!("Back to {place}"))
         .help(format!("Back to {place}"))
         .shortcut_hint("Esc")
-        .size(32.0, 32.0)
+        .size(theme::frame::target(), theme::frame::target())
         .center()
         .radius(8.0)
         .focusable(true)

@@ -51,6 +51,10 @@ pub struct Filters {
     pub mailbox: Vec<String>,
     pub before_ms: Option<i64>,
     pub after_ms: Option<i64>,
+    /// filename:VALUE: an attachment whose file name holds it ("pdf", "invoice"), lowercased.
+    pub filename: Vec<String>,
+    /// is:unanswered (someone's waiting on the person) or is:waiting (the person on someone).
+    pub waiting: Option<crate::know::Waiting>,
 }
 /// A parsed query: FTS terms (each a word, a phrase, or the prefix being typed), and filters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -156,11 +160,17 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
                 }
                 "has" if v.eq_ignore_ascii_case("attachment") || v.eq_ignore_ascii_case("attachments") => f.attachment = Some(true),
                 "has" => p.rejected.push((tok.clone(), "unknownHas")),
+                "filename" => {
+                    f.attachment = Some(true);
+                    f.filename.push(v.to_lowercase())
+                }
                 "is" => match v.to_ascii_lowercase().as_str() {
                     "unread" => f.unread = Some(true),
                     "read" => f.unread = Some(false),
                     "starred" => f.starred = Some(true),
                     "unstarred" => f.starred = Some(false),
+                    "unanswered" => f.waiting = Some(crate::know::Waiting::OnYou),
+                    "waiting" => f.waiting = Some(crate::know::Waiting::OnThem),
                     _ => p.rejected.push((tok.clone(), "unknownIs")),
                 },
                 "in" | "label" => f.mailbox.push(v.to_lowercase()),
@@ -404,7 +414,7 @@ impl Store {
         // Only text decides the match (no filter or mailbox narrows it later), so the best
         // 20,000 text matches hold the first 1,000 conversations.
         let f0 = &p.filters;
-        let plain = f0.before_ms.is_none() && f0.after_ms.is_none() && f0.unread.is_none() && f0.starred.is_none() && f0.attachment.is_none() && f0.mailbox.is_empty() && matches!(scope, "@live" | "@everywhere");
+        let plain = f0.before_ms.is_none() && f0.after_ms.is_none() && f0.unread.is_none() && f0.starred.is_none() && f0.attachment.is_none() && f0.mailbox.is_empty() && f0.filename.is_empty() && f0.waiting.is_none() && matches!(scope, "@live" | "@everywhere");
         let mut with = String::new();
         if let Some(x) = &expr {
             args.push(Value::Text(x.clone()));
@@ -434,6 +444,17 @@ impl Store {
         }
         if f.attachment == Some(true) {
             cond.push("(EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NOT NULL) OR EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id) AND s.bits&128) OR EXISTS(SELECT 1 FROM server_attachment g WHERE (g.a,g.entry)=(e.a,e.id)))".into());
+        }
+        if let Some(kind) = f.waiting {
+            // The conversations waiting, as account and conversation joined by U+001F, in a JSON list.
+            let keys: Vec<String> = self.waiting(kind, now_ms)?.into_iter().map(|(a, c, _)| format!("{a}\u{1f}{c}")).collect();
+            args.push(Value::Text(serde_json::to_string(&keys).unwrap_or_else(|_| "[]".into())));
+            cond.push(format!("(e.a||char(31)||e.conversation) IN (SELECT value FROM json_each(?{}))", args.len()));
+        }
+        for v in &f.filename {
+            // instr: the value as typed, no pattern characters.
+            args.push(Value::Text(v.clone()));
+            cond.push(format!("EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NOT NULL AND instr(lower(p.filename),?{})>0)", args.len()));
         }
         for v in &f.mailbox {
             let known: bool = self.db.query_row(

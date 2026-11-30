@@ -159,8 +159,12 @@ pub fn check_link(text: &str, href: &str) -> Option<LinkCheck> {
     }
     let u = Url::parse(&href).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
     let raw_host = raw_host_of(&href)?;
-    let ascii = u.host_str()?.to_ascii_lowercase();
-    let host = if raw_host.starts_with("xn--") || raw_host.contains(".xn--") { ascii.clone() } else { show_host(&raw_host) };
+    // The host the parser reads is where the link goes: a sender's spelling of another host (a
+    // backslash ends the authority for the parser and every browser, "%65vil" is "evil") is shown
+    // as the parser reads it, and its own only where the two are one host ("bücher.example").
+    let ascii = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let typed = raw_host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let host = if ascii_host(typed) == ascii || ascii.trim_start_matches('[').trim_end_matches(']') == typed { show_host(typed) } else { ascii.clone() };
     // Its site: the shared web rule's registrable domain (`inbox_domain::web_target`), else (http,
     // an address, a local name) the host's own.
     let domain = inbox_domain::web_target(&href).map_or_else(|| registrable_domain(&ascii), |t| t.registrable);

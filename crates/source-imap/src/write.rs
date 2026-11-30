@@ -80,6 +80,25 @@ async fn evidence(w: &mut wire::Wire, set: &str) -> Result<Vec<(u32, String)>> {
     .collect())
 }
 impl Imap {
+    pub async fn ensure_snooze_folder(&mut self) -> Result<()> {
+        let name = inbox_api::SNOOZE_LABEL;
+        if !self.writes {
+            return Err(Error::Unsupported);
+        }
+        if self.folders.values().any(|f| f.name == name) {
+            return Ok(());
+        }
+        let wire = &mut self.state.get_mut().wire;
+        let create = CommandBody::create(name).map_err(|_| Error::Protocol)?;
+        match wire.command(create).await {
+            // Another client may have created it since LIST. Confirm it exists either way.
+            Ok(_) | Err(Error::Refused) => {
+                self.folders = Self::list_folders(wire, &self.account).await?;
+                if self.folders.values().any(|f| f.name == name) { Ok(()) } else { Err(Error::Refused) }
+            }
+            Err(e) => Err(e),
+        }
+    }
     pub async fn writable_folders(&self) -> Result<Vec<s::WritableFolder>> {
         if !self.writes {
             return Err(Error::Unsupported);

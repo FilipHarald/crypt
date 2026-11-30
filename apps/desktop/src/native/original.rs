@@ -43,7 +43,7 @@ fn target(s: &App) -> Option<(Key, Option<String>, String, bool)> {
 
 /// A name the Finder takes: no slashes or colons, no leading dot, not too long. Windows keeps
 /// some characters and device names for itself too.
-fn safe(name: &str) -> String {
+pub(super) fn safe(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
@@ -121,7 +121,9 @@ pub(super) fn start(s: &mut App, tx: &mut Tx) {
     });
 }
 
-fn write(s: &mut App, key: Key, message: Option<String>, to: PathBuf, single: bool) {
+/// A new private temporary folder for the engine to write originals into (Save Original…,
+/// Forward as Attachment).
+pub(super) fn private_dir() -> std::io::Result<PathBuf> {
     static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("inbox-original-{}-{n}", std::process::id()));
@@ -139,15 +141,22 @@ fn write(s: &mut App, key: Key, message: Option<String>, to: PathBuf, single: bo
         }
         made.create(&dir)
     };
-    if let Err(e) = made {
-        alert("Inbox couldn't save the original.", &e.to_string());
-        return;
-    }
+    made.map(|()| dir)
+}
+
+fn write(s: &mut App, key: Key, message: Option<String>, to: PathBuf, single: bool) {
+    let dir = match private_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            alert("Crypt couldn't save the original.", &e.to_string());
+            return;
+        }
+    };
     match s.submit_native(Command::ExportMessages { key, message, dir: dir.clone() }) {
         Some(id) => s.native.export = Some(Export { id, dir, to, single }),
         None => {
             let _removed = std::fs::remove_dir_all(&dir);
-            alert("Inbox couldn't save the original.", "Inbox is busy. Try again in a moment.");
+            alert("Crypt couldn't save the original.", "Crypt is busy. Try again in a moment.");
         }
     }
 }
@@ -170,7 +179,7 @@ pub(super) fn answer(s: &mut App, id: u64, result: &Result<Answer, Fault>) -> bo
                 eprintln!("inbox: saved {n} original message(s)");
             }
         }
-        Err(why) => alert("Inbox couldn't save the original.", &why),
+        Err(why) => alert("Crypt couldn't save the original.", &why),
     }
     true
 }

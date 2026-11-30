@@ -52,7 +52,8 @@ pub fn find_field(s: &App, k: &Kit) -> El {
             // Down or Tab: the keys go into the results, where E, S, # and the rest act (with
             // no results they stay in the field; nothing reaches the mailbox behind the search).
             K::Down | K::Tab => Event::FindToResults,
-            K::Enter if s.mail.finder().is_some_and(|f| f.hits.is_empty()) => return true,
+            // Nothing found: the model may read the words as filters (know.rs).
+            K::Enter if s.mail.finder().is_some_and(|f| f.hits.is_empty()) => Event::Know(crate::mail::know::KnowEvent::Interpret),
             K::Enter => Event::OpenCursor,
             _ => return false,
         };
@@ -224,6 +225,26 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
     let Some(f) = mail.finder() else { return el() };
+    // One of the person's own splits: its rows alone, as the inbox's are, the list showing until
+    // they land (mail/splits.rs).
+    let split = f.split.is_some();
+    // A search the engine can't read (nothing after "from:", over 1,024 bytes) has nothing in
+    // it, whatever the split before it answered: the one line a split that matched nothing
+    // shows, on the results' centre.
+    if split && !crate::mail::splits::readable(&f.query) {
+        return col()
+            .key("find-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(i.page)
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .child(col().key("find-empty-room").w_full().grow(1.0).min_h(0.0).child(super::splits::nothing_here(k, &mail.list_name())));
+    }
+    if split && f.answered.is_empty() {
+        return el();
+    }
     let look = list::look(mail);
     let q = f.query.trim();
     let line = |key: &str, words: String, color: rune::Color| row().key(key.to_owned()).w_full().min_h(30.0).pl(f::text_x()).pr(12.0).center_y().child(text(words).font(ty::UI).color(color).wrap()).role("status");
@@ -237,7 +258,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     let room = rune::memo::layout_size("find-chips-scroll").map_or(f32::MAX, |[w, _]| w);
     let chip_w = |w: &str| rune::text::measure(w, &[], weight(ty::UI, 600.0), None).0 + WORDS;
     let scope_w = rune::text::measure(&mail.title(), &[], weight(ty::UI, 560.0), None).0 + rune::text::measure("Everywhere", &[], ty::UI, None).0 + 34.0 + 9.0;
-    let need = f::text_x() + 12.0 + scope_w + ["Unread", "Starred", "Has attachment", "From…"].iter().map(|w| chip_w(w)).sum::<f32>() + chip_w("Date") + 14.0;
+    let need = f::text_x() + 12.0 + scope_w + ["Unread", "Starred", "Has attachment", "From…", "Files"].iter().map(|w| chip_w(w)).sum::<f32>() + chip_w("Date") + 14.0;
     let fold = need > room;
     let chips = row()
         .key("find-chips")
@@ -259,8 +280,12 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             .child(chip(k, "chip-attachment", "Has attachment", crate::mail::find::has(&f.query, "has:attachment"), Event::FindToggle("has:attachment".into())))
             .child(chip(k, "chip-from", "From…", crate::mail::find::tokens(&f.query).iter().any(|t| t.op.as_deref() == Some("from")), Event::FindToggle("from:".into())))
             .child(date_chip(k, &f.query))
+            // These results' files, in the attachment browser (parts/browse.rs).
+            .child(chip(k, "chip-files", "Files", false, Event::Files(crate::mail::browse::Act::InSearch)))
     };
     head = head.child(row().key("find-chips-scroll").label("Filters").w_full().scroll_x().scroll_edge_fade(16.0).child(chips));
+    // The model reading a search that found nothing (know.rs).
+    head = head.children(crate::parts::answer::reading_search(k, mail));
     // What the operator being typed can take.
     if let Some((_, choices)) = mail.find_suggestions() {
         let mut list = col().key("find-suggestions").role("listbox").label("Suggestions").w_full().px(f::inset()).pt(4.0);
@@ -396,6 +421,8 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 let mail = &s.mail;
                 let hit_at = match rows_of.get(n) {
                     Some(crate::mail::FoundRow::Hit(h)) => *h,
+                    // A split's days as the inbox's list has them.
+                    Some(crate::mail::FoundRow::Heading(words)) if split => return crate::parts::rows::column::header_row(&kit, words, n == 0, look.density),
                     Some(crate::mail::FoundRow::Heading(words)) => {
                         let ink = theme::ink(kit.dark);
                         return row().h(44.0).pl(f::text_x()).items_end().pb(6.0).child(text(words.clone()).font(weight(ty::HEADING, 450.0)).color(ink.muted).a11y_hidden()).role("heading").label(words.clone());
@@ -408,7 +435,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 let state = list::state_of(mail, Some(&item));
                 let key = t.key.clone();
                 let open = item.clone();
-                let marks = crate::parts::rows::column::Marks { matches: Some(&hit.matches) };
+                let marks = crate::parts::rows::column::Marks { matches: (!split).then_some(&hit.matches) };
                 let selected = mail.is_picked(&t.key) || (mail.cursor().as_ref() == Some(&item) && !mail.picking());
                 crate::parts::rows::column::thread_row_marked::<App>(&kit, mail, t, look, state, marks)
                     .key(crate::mail::key_str(&t.key))
@@ -437,10 +464,13 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         });
     // The results take the keys (Down from the field) here: the inbox under them is inert and
     // can't. Not a "find-" key, which holder() reads as the search field's own controls.
-    let body = col().key("find-list").w_full().pb(64.0).child(col().key(RESULTS_KEY).role("listbox").label("Search results").active_descendant(mail.cursor().map(|c| crate::mail::item_key(&c)).unwrap_or_default()).focusable(true).no_focus_ring().w_full().child(col().key("find-rows").w_full().child(rows)));
+    let body = col().key("find-list").w_full().pt(if split { 4.0 } else { 0.0 }).pb(64.0).child(col().key(RESULTS_KEY).role("listbox").label("Search results").active_descendant(mail.cursor().map(|c| crate::mail::item_key(&c)).unwrap_or_default()).focusable(true).no_focus_ring().on_key(super::splits::tab_keys).w_full().child(col().key("find-rows").w_full().child(rows)));
     let scroll = col().key("find-scroll").label("Results").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_margin(list::margin(look, "find-scroll")).items_center().child(body);
     // Whole the frame it opens and gone the frame it closes: no text through text.
-    let layer = col().key("find-layer").absolute(0.0, 0.0).w_full().h_full().fill(i.page).transition(rune::Transition::none()).instant_changes().child(col().w_full().items_center().child(head));
+    let layer = col().key("find-layer").absolute(0.0, 0.0).w_full().h_full().fill(i.page).transition(rune::Transition::none()).instant_changes().children((!split).then(|| col().w_full().items_center().child(head)));
+    if split && empty.is_some() {
+        empty = Some(super::splits::nothing_here(k, &mail.list_name()));
+    }
     match empty {
         Some(center) => layer.child(col().key("find-empty-room").w_full().grow(1.0).min_h(0.0).child(center)),
         None => layer.child(k.scroll_bar(scroll)),
@@ -746,7 +776,8 @@ fn file_button(mail: &crate::mail::Mail, k: &Kit) -> El {
 
 pub fn selection_line(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
-    if !mail.picking() {
+    // The attachment browser takes the list's place: its picks are not the person's there.
+    if !mail.picking() || mail.browsing() {
         return None;
     }
     let i = theme::ink(k.dark);
@@ -873,10 +904,10 @@ pub fn welcome(s: &App, k: &Kit, chrome: Chrome) -> El {
     let column = col()
         .key("welcome")
         .role("main")
-        .label("Inbox")
+        .label("Crypt")
         .w(width)
         .gap(6.0)
-        .child(row().key("welcome-name").w_full().px(24.0).pb(10.0).child(text("Inbox").font(ty::TITLE).color(i.text).role("heading")))
+        .child(row().key("welcome-name").w_full().px(24.0).pb(10.0).child(text("Crypt").font(ty::TITLE).color(i.text).role("heading")))
         // One way on (116): the failure and Sign in again, then the address step.
         .children(match failed_sign_in(s, k) {
             Some(block) => vec![block],

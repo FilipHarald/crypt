@@ -175,7 +175,7 @@ try {
     # itself. Windows Vista and later read PNG-compressed icons; no image tool is needed. A width
     # or height of 0 in the entry means 256, the entry's largest; the PNG keeps its own size.
     $icon = Join-Path $stage 'Inbox.ico'
-    $pngPath = Join-Path $root 'apps\web\site\icons\icon-512.png'
+    $pngPath = Join-Path $root 'apps\desktop\assets\Inbox-512.png'
     $png = [System.IO.File]::ReadAllBytes($pngPath)
     $signature = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
     if ($png.Length -lt 24) { throw "$pngPath is not a PNG" }
@@ -206,7 +206,7 @@ try {
     Copy-Item -LiteralPath $gui -Destination $packageDir
     Copy-Item -LiteralPath $ctl -Destination $packageDir
     Copy-Item -LiteralPath $icon -Destination $packageDir
-    @("Inbox $version", $stamp) | Set-Content -LiteralPath (Join-Path $packageDir 'README.txt') -Encoding ASCII
+    @("Crypt $version", $stamp) | Set-Content -LiteralPath (Join-Path $packageDir 'README.txt') -Encoding ASCII
 
     $dist = Join-Path $target 'dist'
     New-Item -ItemType Directory -Force -Path $dist | Out-Null

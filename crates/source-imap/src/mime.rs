@@ -270,6 +270,8 @@ pub fn header(
         .or_else(|| m.date().map(|d| d.to_timestamp() * 1000))
         .unwrap_or(0);
     let title = m.subject().unwrap_or("(no subject)").to_owned();
+    let threaded = m.references().is_some_and(|v| !v.is_empty())
+        || m.in_reply_to().is_some_and(|v| !v.is_empty());
     let mut related = Vec::new();
     for r in m
         .references()
@@ -293,6 +295,17 @@ pub fn header(
         .first()
         .cloned()
         .unwrap_or_else(|| format!("{id}:t"));
+    // A reply from a client that leaves both threading headers out shares no key with its
+    // original: its subject is the one link left to try.
+    if !threaded
+        && let Some(subject) = m.subject()
+    {
+        let hint = inbox_mail::thread_subject(subject);
+        if hint.chars().count() >= 3 {
+            let kind = if inbox_mail::is_reply_subject(subject) { "r" } else { "o" };
+            related.push(format!("{account}:subject:{kind}:{hint}"));
+        }
+    }
     let author = actors(m.from()).into_iter().next().unwrap_or(s::Actor {
         name: "Unknown".into(),
         endpoint: None,

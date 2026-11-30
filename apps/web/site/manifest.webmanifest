@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Inbox",
-  "short_name": "Inbox",
+  "name": "Crypt",
+  "short_name": "Crypt",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

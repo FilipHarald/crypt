@@ -22,7 +22,8 @@ impl Worker {
         // A new message stays its own conversation's draft, as a reply stays its thread's.
         d.thread = p.thread;
         d.refs = p.refs;
-        d.from = Some(self.store.select_from(a, None, &[])?.address);
+        // From goes out from the address it was written from, when that is verified here.
+        d.from = Some(self.store.select_from(a, None, p.from.as_slice())?.address);
         self.store.save_new_draft(&d)?;
         self.store.link_continuation(&d.id, a, entry)?;
         // The server draft's files come along, fetched once each into the engine's copies.

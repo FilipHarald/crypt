@@ -48,8 +48,8 @@ pub fn entry_at(at: [f32; 2]) -> Option<usize> {
 
 /// A sidebar row's height.
 const ROW: f32 = 32.0;
-/// The foot's glyph buttons beside Try again.
-const SMALL: f32 = 26.0;
+/// The foot's glyph buttons beside Try again: the 28 pt target the app keeps.
+const SMALL: f32 = 28.0;
 /// How far a nested label steps in.
 const NEST: f32 = 16.0;
 
@@ -601,7 +601,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             // words that fit; the whole state stays in the line's tooltip. A download's count
             // alone may take two lines.
             // Two glyphs beside it either way: Try again or Add account, and Settings.
-            let room = width - 20.0 - 16.0 - 18.0 - 10.0 - 2.0 * SMALL;
+            let room = width - 20.0 - 16.0 - 18.0 - 10.0 - 2.0 * SMALL + if stuck { 0.0 } else { 4.0 };
             let fit = |words: &[String]| -> String {
                 words.iter().find(|w| rune::text::measure(w, &[], ty::META, None).0 <= room).or(words.last()).cloned().unwrap_or_default()
             };
@@ -657,7 +657,8 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             let problem = needs;
             let who = row()
                 .key("nav-account")
-                .pr(if stuck { 4.0 } else { 10.0 })
+                // The line's end gives up the room Add account and Settings take to stand apart.
+                .pr(4.0)
                 .role("button")
                 .label(format!("{}{}, settings", a.info.name, if read_only { ", read-only" } else { "" }))
                 .help("Accounts and settings")
@@ -745,7 +746,8 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                     .cursor(rune::Cursor::Pointer)
                     .child(icon(&icons::PLUS, 16.0).color(i.muted).a11y_hidden())
                     .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx));
-                foot = foot.child(add).gap(0.0);
+                // 2 pt from Settings, so the two targets don't touch.
+                foot = foot.child(add.mr(2.0)).gap(0.0);
             }
             foot = foot.child(if theme::frame::phone() { gear } else { gear.w(SMALL) });
             if stuck {

@@ -131,11 +131,23 @@ impl Mail {
     /// Something other than the cursor's row is what the column is about: a message being written,
     /// the picks, the drafts, the scheduled messages, a search with nothing found.
     fn about_something_else(&self) -> bool {
-        self.composing_new() || self.picking() || self.in_drafts() || self.in_scheduled() || (self.finder.is_some() && self.found_hits().is_empty() && self.open_key().is_none())
+        self.composing_new() || self.picking() || self.in_drafts() || self.in_scheduled() || (self.finder.as_ref().is_some_and(|f| f.split.is_none() || !f.answered.is_empty()) && self.found_hits().is_empty() && self.open_key().is_none())
     }
 
     /// The person the cursor's row is with, as `person` has it when no pointer's move is waiting.
     fn person_for_cursor(&self) -> Option<(String, Option<String>)> {
+        // The attachment browser: who sent the file under its cursor (browse.rs).
+        // Until its files land, the person shown before stays (no blink between the two).
+        if self.browsing() {
+            return match self.browse_place() {
+                Some(place) if !place.answered => self.who.last.clone(),
+                _ => self.browse_person(),
+            };
+        }
+        // Cleanup or the screener: the sender under their cursor (clean.rs).
+        if let Some(sender) = self.senders_person() {
+            return Some(sender);
+        }
         // A message being written: its first recipient, once there is one.
         if self.composing_new() {
             let (name, address) = self.writing_to.clone().filter(|(_, a)| self.own_account(a).is_none())?;
@@ -291,6 +303,8 @@ impl Mail {
         let one = whose(hits[0]).filter(|one| hits.iter().all(|s| whose(s).as_ref() == Some(one)));
         let all = one.unwrap_or_else(|| format!("“{words}”"));
         out.push(row(format!("All mail from {all}"), Event::FindWith(format!("{} ", from_query(&words)))));
+        // Their files, in the attachment browser (browse.rs).
+        out.push(row(format!("Files from {all}"), Event::Files(super::browse::Act::FromNamed { words: words.clone(), shown: all.clone() })));
         out
     }
 
@@ -351,6 +365,11 @@ impl Mail {
         let to = self.who.ask.remove(0);
         self.who.busy = true;
         Some(Req::Person { address: self.who.address.clone(), to })
+    }
+
+    /// Whether both halves of the question about this person are out or answered.
+    pub(super) fn person_asked(&self, address: &str) -> bool {
+        self.who.address == address && self.who.ask.is_empty() && self.who.known.iter().any(|k| k.address == address)
     }
 
     pub(super) fn person_answer(&mut self, address: String, to: bool, page: Option<inbox_api::SearchPage>) {

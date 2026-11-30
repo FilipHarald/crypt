@@ -92,10 +92,10 @@ impl Worker {
                 sent.push(("sent.inbox_appends_copy".into(), if s.append { "yes" } else { "no" }.into()));
                 sent.push(("sent.send_check".into(), if verified { "passed" } else { "none passed yet" }.into()));
                 let v = match (verified, s.append) {
-                    (true, false) => "yes (the send check passed with Inbox filing no copy)",
+                    (true, false) => "yes (the send check passed with Crypt filing no copy)",
                     (false, false) => "unknown (no send check yet)",
-                    (false, true) => "unknown (no send check yet; Inbox files the copy itself)",
-                    (true, true) => "no or unknown (Inbox files the copy: set by hand, or by a send check that found no server copy)",
+                    (false, true) => "unknown (no send check yet; Crypt files the copy itself)",
+                    (true, true) => "no or unknown (Crypt files the copy: set by hand, or by a send check that found no server copy)",
                 };
                 sent.push(("sent.server_files".into(), v.into()));
             }

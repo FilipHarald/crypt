@@ -124,6 +124,10 @@ impl Worker {
         if id == super::later::LABEL_FOR_SNOOZE {
             return self.snooze_label_made(&a, &r);
         }
+        if id == super::autopilot::LABEL_FOR_RULE {
+            crate::log::ok_or_note("rule label not made", r);
+            return;
+        }
         self.reply(id, r);
     }
 }

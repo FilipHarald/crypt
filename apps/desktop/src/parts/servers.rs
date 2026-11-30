@@ -319,10 +319,11 @@ pub fn also<S: Host>(k: &Kit, servers: &Servers, listed: &[crate::remote::Device
         .filter(|d| v.servers.iter().any(|s| s.id == d.added_by && s.state != inbox_api::mesh::ServerState::Removed))
         .map(|d| {
             let by = servers.connected_by(&d.id).map_or_else(String::new, |m| w::connected_by(&m, ""));
+            let label = if by.is_empty() { d.name.clone() } else { format!("{}, {by}", d.name) };
             row()
                 .key(format!("device-{}", d.id))
                 .role("listitem")
-                .label(format!("{}, {by}", d.name))
+                .label(label)
                 .w_full()
                 .min_h(48.0)
                 .px(24.0)

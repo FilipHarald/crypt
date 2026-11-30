@@ -1,5 +1,5 @@
 //! Lists, rows, search and what arrived.
-use crate::{Card, Count, LocalClock, PresetId, Route, Tab};
+use crate::{Card, Count, Impostor, LocalClock, PresetId, Route, Tab};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -104,6 +104,10 @@ pub struct Summary {
     pub lead: String,
     pub mailboxes: Vec<String>,
     pub fresh: bool,
+    /// Round 24: the row's newest message looks like someone it isn't (the impostor guard), read
+    /// only while it could show a code; None otherwise, and for nearly all mail on purpose.
+    #[serde(default)]
+    pub impostor: Option<Impostor>,
 }
 /// Where a search matched, as UTF-8 byte ranges into the row's own strings, for highlighting.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

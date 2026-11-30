@@ -247,6 +247,13 @@ pub fn stop(profile: &Path, registration: &Registration, exe: Option<&Path>) -> 
     }
     let deadline = Instant::now() + STOPS;
     while Instant::now() < deadline {
+        // Windows takes about 2 s to refuse a connection to a closed local port, longer than each
+        // try below waits, so there a service whose process is gone has stopped. (Not its lock: one
+        // that can't be opened reads as free.)
+        #[cfg(windows)]
+        if process(registration).is_none() {
+            return Ok(());
+        }
         match TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(()),
             _ => std::thread::sleep(Duration::from_millis(20)),

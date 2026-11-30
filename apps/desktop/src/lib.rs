@@ -59,6 +59,7 @@ pub mod mail;
 pub mod microsoft;
 mod native;
 pub mod parts;
+pub mod preview;
 mod print;
 pub mod remote;
 mod scenes;
@@ -71,5 +72,9 @@ pub mod theme;
 #[cfg(target_arch = "wasm32")]
 mod web;
 pub mod words;
+pub mod write;
+pub mod snippets;
+pub mod agents;
+pub mod contributed;
 
 pub use native::run;

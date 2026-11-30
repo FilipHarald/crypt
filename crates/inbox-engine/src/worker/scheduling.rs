@@ -650,7 +650,7 @@ impl Worker {
     /// A request for this account just succeeded: if it is waiting out a failure with a send
     /// waiting, its next round (which sends first) is now.
     pub(super) fn reachable(&mut self, a: &str) {
-        let waiting_send = self.store.next_hold(a).ok().flatten().is_some();
+        let waiting_send = self.store.next_hold(a, !self.awaits_check(a)).ok().flatten().is_some();
         if let Some(w) = self.accounts.get_mut(a)
             && waiting_send
             && w.job.is_none()
@@ -774,12 +774,17 @@ impl Worker {
                 // The list waits at most 400 ms for a verdict on the new mail; one that comes
                 // later is kept, and never moves a row on screen.
                 // Only where this Mac fetches the account (P4's roles), as in the sync page.
+                // New mail meets the person's rules first, OpenCode or not.
+                self.autopilot_turn();
                 if fresh && self.fetches(&a) {
                     self.down.remove(&a);
                     self.warm(&a)?;
                     // The wait is for text that is on its way (the read-ahead just asked for it):
                     // with none under way no answer can come, so the list is not held for it.
                     self.open_turn(self.reading_ahead(&a).then_some(super::opencode::ON_ARRIVAL), true).await;
+                }
+                if self.fetches(&a) {
+                    self.screen_turn();
                 }
                 self.changed(vec![a.clone()], vec![], true, true, true, true)?;
                 // Discard only uncommitted observations made against the previous base. Epochs
