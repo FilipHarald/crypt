@@ -10,9 +10,13 @@ use tokio::{
 };
 pub use inbox_api::provider::ClientProblem;
 use zeroize::Zeroizing;
+/// The one permission Inbox asks Google for: it reads, changes labels, keeps drafts and sends
+/// (every Gmail call the source makes accepts it), and can't delete for good.
 pub const MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
+/// Never asked for since the app's Google verification set: still taken in a token answer, so an
+/// account whose grant listed it (asked together with gmail.modify before, or read-only) refreshes
+/// as it did, with no new consent.
 pub const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
-const BOTH: &str = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.modify";
 pub struct Config {
     pub(crate) id: String,
     secret: Zeroizing<String>,
@@ -257,8 +261,8 @@ impl Endpoints {
 pub struct Grant {
     pub access: Access,
     pub refresh: Zeroizing<String>,
-    /// The change permission (gmail.modify) was granted. Asked with read, Google's consent page
-    /// lets the person untick it: the grant then reads only, and the account is read-only.
+    /// The change permission (gmail.modify) was granted. A grant that lists gmail.readonly alone
+    /// (from before gmail.modify was the only scope asked) reads only: the account is read-only.
     pub modify: bool,
 }
 pub struct Access {
@@ -365,7 +369,7 @@ pub fn token_answer(status: u16, raw: &[u8], modify: bool, refresh: bool) -> Res
     }
     let t: Tokens = serde_json::from_slice(raw).map_err(|_| Error::Protocol)?;
     // A scope listed must be one this app asked for; a refresh never adds the change permission
-    // to an account that hasn't it (modify is the account's, not the answer's). A fresh consent that asked for both may come back with read alone (the change box
+    // to an account that hasn't it (modify is the account's, not the answer's). A fresh consent may come back with read alone (gmail.readonly granted to this client before, the change box
     // unticked): a read-only grant, not a failure. Neither: the person allowed nothing to read.
     // No scope at all: RFC 6749 §5.1 lets the server leave it out when it granted what was
     // asked, so that is what it means (before round 8 a fresh consent without it failed). A
@@ -505,8 +509,10 @@ impl Flow {
             ("client_id", cfg.id.as_str()),
             ("redirect_uri", cfg.redirect.as_str()),
             ("response_type", "code"),
-            // Change permission asked with read: unticking it leaves a read-only account.
-            ("scope", if modify { BOTH } else { SCOPE }),
+            // gmail.modify alone, whatever the account will be allowed to do: the narrowest scope
+            // that reads and changes mail, and the one the consent screen declares. A read-only
+            // account is Inbox's own setting (writes_enabled), not a narrower grant.
+            ("scope", MODIFY),
             ("access_type", "offline"),
             ("prompt", "consent"),
             ("state", state.secret()),

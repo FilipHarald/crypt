@@ -76,7 +76,7 @@ fi
 
 Counts are for the **locally synced** portion; the two-page command does not promise full coverage. Safe show prints identifiers, label IDs, MIME types, sizes, counts and cache status, never subjects, senders, filenames or message text. It retrieves text for one message without marking it read. Without `--safe`, show is the normal plaintext reader. To continue backfill later: `"$CTL" --profile "$P" sync workspace --until-caught-up`. To reauthorise, rerun the **same add command with the same name**. Crypt checks the provider address and replaces the keychain grant without creating a second mailbox.
 
-The config consists of `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI` as individual `KEY=VALUE` lines. Only the path is stored in the profile. The initial read-only connection requests `https://www.googleapis.com/auth/gmail.readonly`; `users.getProfile` supplies the address, so no OpenID, email or settings scopes are needed. Refresh tokens live in the OS credential store; access tokens live only in memory. Omitting `--paste` tries the exact registered loopback listener first and falls back to pasted completion if that port is occupied.
+The config consists of `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI` as individual `KEY=VALUE` lines. Only the path is stored in the profile. Every sign-in requests `https://www.googleapis.com/auth/gmail.modify` alone (a read-only account is the app's setting, not a narrower grant); `users.getProfile` supplies the address, so no OpenID, email or settings scopes are needed. Refresh tokens live in the OS credential store; access tokens live only in memory. Omitting `--paste` tries the exact registered loopback listener first and falls back to pasted completion if that port is occupied.
 
 `--api-base` requires a marked fixture profile; a marked Gmail profile requires this override. The alternate origin is loopback-only: it serves `/gmail/v1/users/me/…`, `/oauth/authorize` and `/oauth/token`. Omit the override for Google. The read-only Gmail source uses only GET mail methods: metadata first, native thread IDs, read-on-open text parts, and account-wide history. A stale history ID starts a paged inventory with a new baseline, history catch-up and confirmation of unseen IDs; observed labels change underneath any queued overlay. A separate fresh modify grant enables Google mail actions on either type of profile.
 
@@ -266,7 +266,7 @@ A profile from a newer build is refused before the engine starts: "profile is fr
 |---|---|
 | `schema [--derived]` (no engine, read-only) | version, oldest reader, each table's kind and rows (`--derived`: derived names only) |
 | `discover ADDRESS` | provider, sign-in, servers, source, complete, reason, ms |
-| `account add google … --access read-only\|modify` | asks gmail.modify in the first consent with `modify`; prints `read_only=` |
+| `account add google … --access read-only\|modify` | asks gmail.modify in the first consent either way; prints `read_only=` |
 | `label create ACCOUNT NAME`, `label rename ACCOUNT LABEL NAME`, `label delete ACCOUNT LABEL` | `Label { undo, label }` (Gmail) |
 | `label impact ACCOUNT LABEL` | conversations, messages, only_here |
 | `label undo N` | `Label { undo, label }` |
