@@ -642,6 +642,8 @@ pub const OPEN_IN_BROWSER: &str = "Open in browser";
 pub const UNSUBSCRIBE: &str = "Unsubscribe from this list";
 pub const DISCARD_DRAFT: &str = "Discard draft";
 pub const CHECK_MAIL: &str = "Check for new mail";
+/// The command menu's way to unread mail everywhere: Search for "is:unread".
+pub const UNREAD_SEARCH: &str = "Unread mail (search is:unread)";
 pub const MARK_ALL_READ: &str = "Mark all as read";
 pub const RENAME: &str = "Rename";
 pub const PRINT: &str = "Print";

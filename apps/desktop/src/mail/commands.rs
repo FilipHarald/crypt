@@ -581,6 +581,8 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     // Nothing to check before there's an account (the Mac's Mailbox menu reads this too).
     if !s.directory().demo() && !s.directory().none() {
         out.push(cmd(GoTo, w::CHECK_MAIL, Event::CheckMail, CHECK_MAIL));
+        // Unread mail everywhere: Search for "is:unread", without typing it.
+        out.push(cmd(GoTo, w::UNREAD_SEARCH, Event::FindWith("is:unread".into()), &[]));
     }
     // Somewhere in a long mailbox by its date (the picker takes a month and year).
     // Not in the bundled inbox: the engine lands a sectioned layout at its end, and not over
